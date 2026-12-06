@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""devpreview — print the browser URL for a file, directory or port on this machine.
+
+    devpreview report.html     -> http://localhost:7777/home/foo/proj/report.html
+    devpreview 5173            -> http://localhost:5173/
+    devpreview                 -> the dashboard (servers and recent files)
+
+Files are served by devfiles (localhost:7777) and must live under ~ or /tmp.
+The URLs work here and from the laptop's remote-dev browser.
+"""
+
+import socket
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+PORT = 7777
+ROOTS = (Path.home(), Path("/tmp"))
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__.strip())
+        return 0
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+    except OSError:
+        print(f"devpreview: devfiles is not running on port {PORT} "
+              "(systemctl --user enable --now devfiles)", file=sys.stderr)
+    if not args:
+        print(f"http://localhost:{PORT}/")
+        return 0
+    status = 0
+    for arg in args:
+        if arg.isdigit():
+            print(f"http://localhost:{arg}/")
+            continue
+        path = Path(arg).expanduser().resolve()
+        if not path.exists():
+            print(f"devpreview: {arg}: no such file", file=sys.stderr)
+            status = 1
+            continue
+        if not any(path == r or r in path.parents for r in ROOTS):
+            print(f"devpreview: {arg}: only files under ~ or /tmp are served; copy it there",
+                  file=sys.stderr)
+            status = 1
+            continue
+        print(f"http://localhost:{PORT}{quote(str(path))}{'/' if path.is_dir() else ''}")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

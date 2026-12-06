@@ -151,6 +151,60 @@ directly and uses its normal audio devices. Wallpaper images, icon themes, VPN
 credentials, and application state are not bundled. The bar requests the optional
 Tela-circle-grey-dark icon theme; GTK uses available icons if it is not installed.
 
+## Remote dev (review the dev PC's work from the laptop)
+
+A dedicated Firefox profile on the laptop sends every request, `localhost`
+included, through an SSH SOCKS tunnel, so in that window `http://localhost:PORT`
+is the dev PC. Dev servers bound only to 127.0.0.1 or ::1 work unchanged; nothing
+on the dev PC is exposed to the network.
+
+Dev PC (`fooarchssaur`):
+
+```sh
+python foodotfiles.py install remote-dev-host agents --force
+systemctl --user daemon-reload && systemctl --user enable --now devfiles
+```
+
+- `devfiles` serves `~` and `/tmp` on `localhost:7777` at their absolute paths
+  (`http://localhost:7777/home/foo/x/report.html`) with no caching, and reloads
+  served HTML when the page or a file beside it changes. `http://localhost:7777/`
+  is a dashboard of listening dev servers and recently changed HTML/PDF files.
+- `devpreview FILE|PORT` prints the URL to open.
+- `devreview` puts a decision in front of you: an agent writes a small JSON (or a
+  one-liner) with questions, choices and context blocks (Markdown, images,
+  `shot` screenshots, captured `git diff`s), gets a URL, and ends its turn. You
+  answer in the browser and paste the copied reply (`review <id>: ...`) back into
+  the agent. Reviews live in `/tmp/devreview/<id>/`; the contract is
+  `remote-dev/review-spec.md`, the agent guide `devreview --help`.
+- `devshot URL out.png [--viewport 390x844] [--full-page] [--wait-for CSS]` takes
+  a headless Chromium screenshot (Chromium's sandbox on) and prints JSON with
+  page errors. Install its pinned playwright-core once with
+  `remote-dev/host/devshot-install.sh` (needs Node and `/usr/bin/chromium`).
+- `agents/AGENTS.md` is the global instruction file for every coding agent
+  (Claude Code, Codex, Antigravity, pi, omp): localhost and `devpreview` URLs
+  instead of `file://` paths, `devreview` for decisions.
+
+Laptop (Yoga):
+
+```sh
+python foodotfiles.py install remote-dev-client
+systemctl --user daemon-reload && systemctl --user enable --now remote-dev-tunnel
+xdg-settings set default-web-browser remote-dev-url-router.desktop
+```
+
+- `remote-dev-tunnel.service` keeps `ssh -N -D 127.0.0.1:1080 fooarchssaur`
+  up and reconnects on its own. It needs a key without a passphrase (BatchMode).
+  To target another host, put `REMOTE_DEV_HOST=name` in `~/.config/remote-dev.env`.
+- **Super+B** (or "Firefox (dev PC)" in the launcher) opens the profile, which
+  has an amber stripe at the top so it can't be mistaken for the local browser.
+- The URL router is the default browser: a `localhost` link with no listener on
+  that port on the laptop (for example one printed in an SSH session) opens in
+  the dev PC profile; everything else opens in normal Firefox. To undo it:
+  `xdg-settings set default-web-browser firefox.desktop`.
+
+If the dev PC window shows "proxy server is refusing connections", the tunnel is
+down: `systemctl --user status remote-dev-tunnel`.
+
 ## Update and inspect
 
 ```sh

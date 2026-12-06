@@ -1,0 +1,20 @@
+[Unit]
+Description=SOCKS tunnel to the dev PC for the remote-dev browser
+StartLimitIntervalSec=0
+
+[Service]
+# Override in ~/.config/remote-dev.env, e.g. REMOTE_DEV_HOST=otherbox
+Environment=REMOTE_DEV_HOST=fooarchssaur REMOTE_DEV_SOCKS=1080
+EnvironmentFile=-%h/.config/remote-dev.env
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:${REMOTE_DEV_SOCKS} \
+    -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+    -o ControlMaster=no -o ControlPath=none \
+    ${REMOTE_DEV_HOST}
+Restart=always
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=30
+
+[Install]
+WantedBy=default.target

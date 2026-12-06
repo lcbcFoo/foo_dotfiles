@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox (dev PC)
+GenericName=Browser whose localhost is the dev PC
+Comment=Firefox through the remote-dev SSH tunnel
+Exec=/home/foo/.local/bin/remote-browser %u
+Icon=firefox
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=remote-dev-firefox

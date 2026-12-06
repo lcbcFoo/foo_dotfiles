@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""devreview — ask the operator to decide something in the remote-dev browser.
+
+    devreview FILE.json                     validate, build, print URL
+    devreview -q "Question?" [-c LABEL]... [--preset approve|triage|check|yesno]
+              [--title T] [--ask A] [--md FILE] [--image FILE] [--shot URL] [--diff ARGS]
+    devreview --check FILE.json             validate only
+    devreview --help                        the agent-facing guide
+
+Builds /tmp/devreview/<id>/ (review.json plus copied images), served by devfiles at
+http://localhost:7777/tmp/devreview/<id>/. Contract: remote-dev/review-spec.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+PORT = 7777
+ROOT = Path("/tmp/devreview")
+DEVSHOT = Path("~/.local/bin/devshot").expanduser()
+ID_RE = re.compile(r"[a-z0-9-]{1,40}")
+VIEWPORT_RE = re.compile(r"\d{2,5}x\d{2,5}")
+IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp", "svg"}
+TEXT_EXT = {".md", ".txt", ".log"}
+PRESETS = {
+    "approve": [("approve", "Approve"), ("revise", "Revise")],
+    "triage": [("now", "Do now"), ("later", "Later"), ("skip", "Skip")],
+    "check": [("ok", "Looks right"), ("wrong", "Wrong")],
+    "yesno": [("yes", "Yes"), ("no", "No")],
+}
+MAX_JSON, MAX_IMAGE, MAX_FILE, MAX_DIFF = 2 * 1024 * 1024, 10 * 1024 * 1024, 200 * 1024, 300 * 1024
+BLOCK_KEYS = {
+    "md": {"md"}, "file": {"file"}, "image": {"image", "caption"}, "diff": {"diff", "cwd"},
+    "shot": {"shot", "viewport", "full_page", "wait_for", "caption"},
+}
+SHOT_KEYS = {"shot", "viewport", "full_page", "wait_for"}
+
+HELP = """\
+devreview — put a decision in front of the operator, then end your turn.
+
+Use it when you need the operator to choose, approve or answer something that
+is easier to judge with a plan, screenshots or a diff beside it. Do not use it
+for yes/no questions you can ask in plain text.
+
+  devreview FILE.json        validate, build, print the URL (--check: validate only)
+  devreview -q "Question?" [-c LABEL]... [--preset approve|triage|check|yesno]
+            [--title T] [--ask A] [--md FILE] [--image FILE] [--shot URL] [--diff ARGS]
+
+Give the operator the printed URL and end your turn. They answer in the browser
+and paste a reply that starts with "review <id>". Nothing is sent back otherwise.
+Errors: exit 1, one line per problem on stderr naming the JSON path; nothing is made.
+
+INPUT (paths relative to the JSON file, ~ ok)
+  title      required, <= 120      ask       required, <= 2000 (what to decide)
+  context    optional, <= 20 blocks, shown in order above the questions:
+    {"md": "markdown"}                          <= 20000 chars
+    {"file": "PLAN.md"}                         .md/.txt/.log, <= 200 KB
+    {"image": "a.png", "caption": "..."}        png jpg gif webp svg, <= 10 MB
+    {"shot": "http://localhost:5173/", "viewport": "390x844", "caption": "...",
+     "full_page": true, "wait_for": "CSS"}      devreview runs devshot (default 1280x800)
+    {"diff": "HEAD~1", "cwd": "~/proj"}         git diff ARGS in cwd; "" = working tree;
+                                                empty diff is an error; capped 300 KB
+  questions  required, 1..30: {id, title <= 300, detail <= 2000 md (optional),
+             choices, recommend (optional choice id)}
+  ids        [a-z0-9-]{1,40}; question ids unique; choice ids unique per question
+  choices    0..8 of {id, label, note <= 300 (opt), image or shot (opt)}; 0 = note-only
+             question. Or a preset string:
+               approve  approve/revise      triage  now/later/skip
+               check    ok/wrong            yesno   yes/no
+
+REPLY (the operator pastes this; one line per question, in order)
+  review r-k3f9q2: Checkout redesign
+  - layout: a
+  - plan: revise — split step 3 into two PRs
+  - copy: (unanswered)
+  - naming: — call it "basket"        (note, no choice)
+  note: ship the mobile one first     (optional overall note)
+
+ONE-LINER (single question, id "q"; -c labels become slugged ids)
+  devreview -q "Use SQLite or Postgres?" -c "Use SQLite" -c "Use Postgres" --diff HEAD~1
+
+EXAMPLE review.json
+  {"title": "Checkout redesign", "ask": "Pick a layout and approve the plan",
+   "context": [{"file": "PLAN.md"},
+               {"shot": "http://localhost:5173/cart", "viewport": "390x844", "caption": "Today"},
+               {"diff": "HEAD~1", "cwd": "~/proj"}],
+   "questions": [
+     {"id": "layout", "title": "Which layout?", "recommend": "a",
+      "choices": [{"id": "a", "label": "Single column", "image": "a.png"},
+                  {"id": "b", "label": "Two columns", "shot": "http://localhost:5173/?v=b"}]},
+     {"id": "plan", "title": "The plan above", "choices": "approve"},
+     {"id": "naming", "title": "Naming concerns?"}]}
+"""
+
+
+class Build:
+    """One review under construction: collects problems and copies images into `out`."""
+
+    def __init__(self, out: Path, base: Path, capture: bool = True):
+        self.out, self.base, self.capture = out, base, capture
+        self.errs: list[str] = []
+        self.images = 0
+        self.seen: dict[str, str] = {}
+
+    def err(self, path: str, msg: str) -> None:
+        self.errs.append(f"{path}: {msg}")
+
+    def path(self, p: str) -> Path:
+        p = Path(p).expanduser()
+        return p if p.is_absolute() else self.base / p
+
+    # --- primitives
+
+    def text(self, v, path, hi, required=True) -> str | None:
+        if not isinstance(v, str):
+            self.err(path, "must be a string")
+        elif required and not v.strip():
+            self.err(path, "must not be empty")
+        elif len(v) > hi:
+            self.err(path, f"too long ({len(v)} chars; at most {hi})")
+        else:
+            return v
+        return None
+
+    def obj(self, v, path, allowed, required=()) -> bool:
+        if not isinstance(v, dict):
+            self.err(path, "must be an object")
+            return False
+        dot = f"{path}." if path else ""
+        for k in sorted(set(v) - set(allowed)):
+            self.err(f"{dot}{k}", "unknown field")
+        for k in required:
+            if k not in v:
+                self.err(f"{dot}{k}", "required")
+        return all(k in v for k in required)
+
+    def ident(self, v, path) -> str | None:
+        if not isinstance(v, str) or not ID_RE.fullmatch(v):
+            self.err(path, "must match [a-z0-9-]{1,40}")
+            return None
+        return v
+
+    # --- media
+
+    def next_name(self, ext: str) -> str:
+        self.images += 1
+        return f"img-{self.images}.{ext}"
+
+    def image(self, v, path) -> str | None:
+        if not isinstance(v, str) or not v:
+            self.err(path, "must be a file path")
+            return None
+        src = self.path(v)
+        ext = src.suffix.lower().lstrip(".")
+        if ext not in IMAGE_EXT:
+            self.err(path, f"unsupported image type {src.suffix or '(none)'!r}; use {', '.join(sorted(IMAGE_EXT))}")
+        elif not src.is_file():
+            self.err(path, f"no such file: {v}")
+        elif src.stat().st_size > MAX_IMAGE:
+            self.err(path, f"image is {src.stat().st_size // 1024} KB; at most {MAX_IMAGE // 1024 // 1024} MB")
+        else:
+            key = str(src.resolve())
+            if key not in self.seen:
+                name = self.next_name(ext)
+                try:
+                    shutil.copyfile(src, self.out / name)
+                except OSError as e:
+                    self.err(path, f"cannot read {v}: {e.strerror}")
+                    return None
+                self.seen[key] = name
+            return self.seen[key]
+        return None
+
+    def shot(self, b: dict, path) -> str | None:
+        url, vp = b["shot"], b.get("viewport", "1280x800")
+        if not isinstance(url, str) or not re.match(r"https?://\S+$", url):
+            self.err(f"{path}.shot", "must be an http(s) URL")
+        if not isinstance(vp, str) or not VIEWPORT_RE.fullmatch(vp):
+            self.err(f"{path}.viewport", "must look like 390x844")
+        if "full_page" in b and not isinstance(b["full_page"], bool):
+            self.err(f"{path}.full_page", "must be true or false")
+        if "wait_for" in b:
+            self.text(b["wait_for"], f"{path}.wait_for", 300)
+        if self.errs:
+            return None
+        if not DEVSHOT.exists():
+            self.err(f"{path}.shot", f"devshot is not installed ({DEVSHOT})")
+            return None
+        name = self.next_name("png")
+        if not self.capture:
+            return name
+        cmd = [str(DEVSHOT), url, str(self.out / name), "--viewport", vp]
+        if b.get("full_page"):
+            cmd.append("--full-page")
+        if b.get("wait_for"):
+            cmd += ["--wait-for", b["wait_for"]]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            self.err(f"{path}.shot", "devshot timed out after 180s")
+            return None
+        out = self.out / name
+        if r.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            why = devshot_error(r)
+            self.err(f"{path}.shot", f"devshot failed for {url}: {why}")
+            return None
+        if out.stat().st_size > MAX_IMAGE:
+            self.err(f"{path}.shot", f"screenshot is larger than {MAX_IMAGE // 1024 // 1024} MB")
+            return None
+        return name
+
+    def media(self, b: dict, path) -> str | None:
+        return self.image(b["image"], f"{path}.image") if "image" in b else self.shot(b, path)
+
+    # --- context blocks
+
+    def block(self, b, path) -> dict | None:
+        if not isinstance(b, dict):
+            self.err(path, "must be an object")
+            return None
+        kinds = [k for k in BLOCK_KEYS if k in b]
+        if len(kinds) != 1:
+            self.err(path, "needs exactly one of: " + ", ".join(BLOCK_KEYS))
+            return None
+        kind = kinds[0]
+        if not self.obj(b, path, BLOCK_KEYS[kind]):
+            return None
+        if kind == "md":
+            t = self.text(b["md"], f"{path}.md", 20000)
+            return {"type": "md", "text": t} if t is not None else None
+        if kind == "file":
+            t = self.file_text(b["file"], f"{path}.file")
+            return {"type": "md", "text": t} if t is not None else None
+        if kind == "diff":
+            return self.diff(b, path)
+        src = self.media(b, path)
+        cap = self.text(b["caption"], f"{path}.caption", 300) if "caption" in b else None
+        if src is None:
+            return None
+        return {"type": "image", "src": src, **({"caption": cap} if cap else {})}
+
+    def file_text(self, v, path) -> str | None:
+        if not isinstance(v, str) or not v:
+            self.err(path, "must be a file path")
+            return None
+        p = self.path(v)
+        if p.suffix.lower() not in TEXT_EXT:
+            self.err(path, "must be a .md, .txt or .log file")
+        elif not p.is_file():
+            self.err(path, f"no such file: {v}")
+        elif p.stat().st_size > MAX_FILE:
+            self.err(path, f"file is {p.stat().st_size // 1024} KB; at most {MAX_FILE // 1024} KB")
+        else:
+            try:
+                text = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                self.err(path, f"cannot read {v} as UTF-8: {getattr(e, 'strerror', None) or e.reason}")
+                return None
+            if p.suffix.lower() == ".md":
+                return text
+            fence = "`" * max([3] + [len(m) + 1 for m in re.findall(r"`+", text)])
+            return f"{fence}\n{text.rstrip(chr(10))}\n{fence}"
+        return None
+
+    def diff(self, b: dict, path) -> dict | None:
+        args = b["diff"]
+        if not isinstance(args, str):
+            self.err(f"{path}.diff", "must be a string of git diff arguments (\"\" = working tree)")
+            return None
+        cwd = self.path(b["cwd"]) if isinstance(b.get("cwd"), str) and b["cwd"] else None
+        if "cwd" in b and cwd is None:
+            self.err(f"{path}.cwd", "must be a directory path")
+            return None
+        cwd = cwd or Path.cwd()
+        try:
+            argv = shlex.split(args)
+        except ValueError as e:
+            self.err(f"{path}.diff", f"cannot parse arguments: {e}")
+            return None
+        if any(a == "-o" or a.startswith("--output") for a in argv):
+            self.err(f"{path}.diff", "--output is not allowed")
+            return None
+        if not cwd.is_dir():
+            self.err(f"{path}.cwd", f"no such directory: {cwd}")
+            return None
+        if subprocess.run(["git", "-C", str(cwd), "rev-parse", "--git-dir"], capture_output=True).returncode:
+            self.err(f"{path}.cwd", f"not a git repository: {cwd}")
+            return None
+        r = subprocess.run(["git", "-C", str(cwd), "diff", "--no-color", *argv], capture_output=True)
+        if r.returncode not in (0, 1) or (r.returncode and not r.stdout):   # 1 = differences, with --no-index or --exit-code
+            msg = r.stderr.decode(errors="replace").strip().splitlines()
+            self.err(f"{path}.diff", f"git diff failed: {msg[0] if msg else 'exit ' + str(r.returncode)}")
+            return None
+        if not r.stdout.strip():
+            self.err(f"{path}.diff", "diff is empty")
+            return None
+        data, truncated = r.stdout[:MAX_DIFF], len(r.stdout) > MAX_DIFF
+        return {"type": "diff", "args": args, "text": data.decode(errors="replace").rstrip("�"),
+                "truncated": truncated}
+
+    # --- questions
+
+    def choices(self, v, path) -> list[dict] | None:
+        if isinstance(v, str):
+            if v not in PRESETS:
+                self.err(path, f"unknown preset {v!r}; use {', '.join(PRESETS)}")
+                return None
+            return [{"id": i, "label": label} for i, label in PRESETS[v]]
+        if not isinstance(v, list):
+            self.err(path, "must be a list of choices or a preset name")
+            return None
+        if len(v) > 8:
+            self.err(path, f"too many choices ({len(v)}; at most 8)")
+            return None
+        out, ids = [], set()
+        for i, c in enumerate(v):
+            p = f"{path}[{i}]"
+            if not self.obj(c, p, {"id", "label", "note", "image"} | SHOT_KEYS,
+                            ("id", "label")):
+                continue
+            if "image" in c and "shot" in c:
+                self.err(p, "use image or shot, not both")
+                continue
+            if "shot" not in c and (SHOT_KEYS - {"shot"}) & set(c):
+                self.err(p, "viewport, full_page and wait_for need a shot")
+                continue
+            cid = self.ident(c["id"], f"{p}.id")
+            if cid in ids:
+                self.err(f"{p}.id", f"duplicate id {cid!r}")
+            ids.add(cid)
+            ch: dict = {"id": cid, "label": self.text(c["label"], f"{p}.label", 200)}
+            if "note" in c and (n := self.text(c["note"], f"{p}.note", 300)):
+                ch["note"] = n
+            if "image" in c or "shot" in c:
+                if (m := self.media(c, p)):
+                    ch["image"] = m
+            out.append(ch)
+        return out
+
+    def question(self, q, path, seen: set) -> dict | None:
+        if not self.obj(q, path, {"id", "title", "detail", "choices", "recommend"}, ("id", "title")):
+            return None
+        qid = self.ident(q["id"], f"{path}.id")
+        if qid in seen:
+            self.err(f"{path}.id", f"duplicate id {qid!r}")
+        seen.add(qid)
+        out: dict = {"id": qid, "title": self.text(q["title"], f"{path}.title", 300)}
+        if "detail" in q and (d := self.text(q["detail"], f"{path}.detail", 2000)):
+            out["detail"] = d
+        choices = self.choices(q.get("choices", []), f"{path}.choices")
+        if "recommend" in q:
+            ids = [c["id"] for c in choices or []]
+            if not isinstance(q["recommend"], str) or q["recommend"] not in ids:
+                if choices is not None:
+                    self.err(f"{path}.recommend", "must be one of the choice ids" + (f" ({', '.join(ids)})" if ids else " (this question has no choices)"))
+            else:
+                out["recommend"] = q["recommend"]
+        out["choices"] = choices or []
+        return out
+
+    def review(self, doc) -> dict | None:
+        if not self.obj(doc, "", {"title", "ask", "context", "questions"}, ("title", "ask", "questions")):
+            return None
+        title = self.text(doc["title"], "title", 120)
+        ask = self.text(doc["ask"], "ask", 2000)
+        context = []
+        ctx = doc.get("context", [])
+        if not isinstance(ctx, list) or len(ctx) > 20:
+            self.err("context", "must be a list of at most 20 blocks")
+        else:
+            context = [b for i, x in enumerate(ctx) if (b := self.block(x, f"context[{i}]"))]
+        questions = []
+        qs = doc["questions"]
+        if not isinstance(qs, list) or not 1 <= len(qs) <= 30:
+            self.err("questions", "must be a list of 1 to 30 questions")
+        else:
+            seen: set = set()
+            questions = [q for i, x in enumerate(qs) if (q := self.question(x, f"questions[{i}]", seen))]
+        if self.errs:
+            return None
+        return {"title": title, "ask": ask, "context": context, "questions": questions}
+
+
+def devshot_error(r: subprocess.CompletedProcess) -> str:
+    for stream in (r.stdout, r.stderr):
+        s = stream.strip()
+        if s:
+            try:
+                j = json.loads(s.splitlines()[-1])
+                if isinstance(j, dict) and j.get("error"):
+                    return str(j["error"])
+            except ValueError:
+                pass
+    lines = (r.stderr.strip() or r.stdout.strip()).splitlines()
+    return lines[-1] if lines else f"exit {r.returncode}"
+
+
+def slug(label: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:40].strip("-")
+
+
+def one_liner(a) -> dict:
+    q = a.q
+    title = a.title or (q if len(q) <= 120 else q[:119] + "…")
+    choices = [{"id": slug(c), "label": c} for c in a.c] or a.preset or []
+    return {"title": title, "ask": a.ask or q, "context": a.blocks,
+            "questions": [{"id": "q", "title": q, "choices": choices}]}
+
+
+def run(doc: dict, base: Path, check: bool) -> int:
+    ROOT.mkdir(mode=0o755, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=ROOT))
+    try:
+        os.chmod(tmp, 0o755)
+        b = Build(tmp, base, capture=not check)
+        review = b.review(doc)
+        if review is None or b.errs:
+            for e in b.errs:
+                print(e, file=sys.stderr)
+            return 1
+        if check:
+            print("ok")
+            return 0
+        while True:
+            rid = "r-" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(6))
+            if not (ROOT / rid).exists():
+                break
+        full = {"version": 1, "id": rid, "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "cwd": os.getcwd(), **review}
+        data = json.dumps(full, ensure_ascii=False, indent=2).encode()
+        if len(data) > MAX_JSON:
+            print(f"review.json: too large ({len(data) // 1024} KB; at most {MAX_JSON // 1024} KB)", file=sys.stderr)
+            return 1
+        (tmp / "review.json").write_bytes(data + b"\n")
+        os.rename(tmp, ROOT / rid)
+        tmp = None
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+    except OSError:
+        print(f"devreview: devfiles is not running on port {PORT} (systemctl --user enable --now devfiles)",
+              file=sys.stderr)
+    print(f"http://localhost:{PORT}/tmp/devreview/{rid}/")
+    print(f'Give the operator this URL and end your turn; the reply starts with "review {rid}".')
+    return 0
+
+
+class Block(argparse.Action):
+    """--md/--image/--shot/--diff append context blocks in command-line order."""
+    KEYS = {"--md": "file", "--image": "image", "--shot": "shot", "--diff": "diff"}
+
+    def __call__(self, parser, ns, value, option_string=None):
+        ns.blocks.append({self.KEYS[option_string]: value})
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="devreview", add_help=False)
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("-q")
+    ap.add_argument("-c", action="append", default=[])
+    ap.add_argument("--preset", choices=list(PRESETS))
+    ap.add_argument("--title")
+    ap.add_argument("--ask")
+    for flag in Block.KEYS:
+        ap.add_argument(flag, action=Block, metavar="X")
+    ap.set_defaults(blocks=[])
+    a = ap.parse_args()
+    if a.help:
+        print(HELP, end="")
+        return 0
+    if bool(a.file) == bool(a.q):
+        ap.error("give FILE.json or -q QUESTION (see devreview --help)")
+    if a.file:
+        if a.c or a.preset or a.title or a.ask or a.blocks:
+            ap.error("-c/--preset/--title/--ask/--md/--image/--shot/--diff only go with -q")
+        path = Path(a.file).expanduser()
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as e:
+            print(f"{a.file}: cannot read: {e.strerror}", file=sys.stderr)
+            return 1
+        except ValueError as e:
+            print(f"{a.file}: invalid JSON: {e}", file=sys.stderr)
+            return 1
+        base = path.resolve().parent
+    else:
+        doc, base = one_liner(a), Path.cwd()
+    return run(doc, base, a.check)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

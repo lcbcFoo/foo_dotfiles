@@ -47,7 +47,42 @@ CONFIGS: dict[str, dict] = {
             ("dolphin/applications/org.gnome.Nautilus.desktop", "~/.local/share/applications/org.gnome.Nautilus.desktop"),
         ]
     },
+    # Laptop side of remote-dev: SSH SOCKS tunnel + a Firefox whose localhost is the dev PC.
+    "remote-dev-client": {
+        "links": [
+            ("remote-dev/client/remote-dev-tunnel.service", "~/.config/systemd/user/remote-dev-tunnel.service"),
+            ("remote-dev/client/remote-browser", "~/.local/bin/remote-browser"),
+            ("remote-dev/client/remote-dev-url-router", "~/.local/bin/remote-dev-url-router"),
+            ("remote-dev/client/remote-browser.desktop", "~/.local/share/applications/remote-browser.desktop"),
+            ("remote-dev/client/remote-dev-url-router.desktop", "~/.local/share/applications/remote-dev-url-router.desktop"),
+            ("remote-dev/client/firefox/user.js", "~/.local/share/remote-dev/firefox/user.js"),
+            ("remote-dev/client/firefox/userChrome.css", "~/.local/share/remote-dev/firefox/chrome/userChrome.css"),
+        ]
+    },
+    # Dev PC side of remote-dev: file server/dashboard on localhost:7777, devpreview, devreview, devshot.
+    "remote-dev-host": {
+        "links": [
+            ("remote-dev/host/devfiles.py", "~/.local/bin/devfiles"),
+            ("remote-dev/host/devpreview", "~/.local/bin/devpreview"),
+            ("remote-dev/host/devreview", "~/.local/bin/devreview"),
+            ("remote-dev/host/devshot.mjs", "~/.local/bin/devshot"),
+            ("remote-dev/host/devfiles.service", "~/.config/systemd/user/devfiles.service"),
+        ]
+    },
+    # One global instruction file for every coding agent on the dev PC.
+    "agents": {
+        "links": [
+            ("agents/AGENTS.md", "~/.claude/CLAUDE.md"),
+            ("agents/AGENTS.md", "~/.codex/AGENTS.md"),
+            ("agents/AGENTS.md", "~/.gemini/GEMINI.md"),
+            ("agents/AGENTS.md", "~/.pi/agent/AGENTS.md"),
+            ("agents/AGENTS.md", "~/.omp/agent/AGENTS.md"),
+        ]
+    },
 }
+
+# Only installed/checked/removed when named explicitly.
+OPT_IN = {"hypr-login", "remote-dev-client", "remote-dev-host", "agents"}
 
 PROFILES = {
     "hypr": ("hypr/profiles/{profile}.lua", "hypr/machine.lua"),
@@ -98,8 +133,8 @@ def rel_link(src: Path, dst: Path) -> str:
 
 def selected(names: list[str]) -> list[str]:
     if not names:
-        # Starting a graphical session at login is an explicit opt-in.
-        return [name for name in CONFIGS if name != "hypr-login"]
+        # Login autostart and machine-role configs are explicit opt-ins.
+        return [name for name in CONFIGS if name not in OPT_IN]
     unknown = [n for n in names if n not in CONFIGS]
     if unknown:
         sys.exit(f"unknown config(s): {', '.join(unknown)} (have: {', '.join(CONFIGS)})")

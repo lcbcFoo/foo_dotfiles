@@ -1,0 +1,34 @@
+#!/bin/sh
+# Default-browser shim. A localhost URL whose port has no listener on this
+# laptop was almost certainly printed on the dev PC (e.g. in an SSH session),
+# so it opens in remote-browser; everything else opens in normal Firefox.
+remote="$HOME/.local/bin/remote-browser"
+
+for url; do
+    case $url in
+        http://*|https://*) ;;
+        *) firefox "$url"; continue ;;
+    esac
+    hostport=${url#*://}
+    hostport=${hostport%%[/?#]*}
+    case $hostport in
+        \[*\]:*) host=${hostport%:*} port=${hostport##*:} ;;
+        \[*\]) host=$hostport port= ;;
+        *:*) host=${hostport%:*} port=${hostport##*:} ;;
+        *) host=$hostport port= ;;
+    esac
+    case $host in
+        localhost|127.0.0.1|0.0.0.0|\[::1\]) ;;
+        *) firefox "$url"; continue ;;
+    esac
+    if [ -z "$port" ]; then
+        case $url in https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    if [ -n "$(ss -Hltn "sport = :$port")" ]; then
+        firefox "$url"
+    else
+        # Browsers refuse 0.0.0.0; servers print it when bound to all interfaces.
+        [ "$host" = 0.0.0.0 ] && url=$(printf '%s' "$url" | sed 's#://0\.0\.0\.0#://localhost#')
+        "$remote" "$url"
+    fi
+done

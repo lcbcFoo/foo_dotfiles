@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox (localhost router)
+Comment=Opens dev PC localhost links in the remote-dev browser, everything else in Firefox
+Exec=/home/foo/.local/bin/remote-dev-url-router %u
+Icon=firefox
+Terminal=false
+NoDisplay=true
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

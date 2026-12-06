@@ -1,0 +1,8 @@
+/* remote-dev profile: amber stripe so this window is never mistaken for the
+   laptop's own browser. */
+#navigator-toolbox {
+    border-top: 4px solid #e5a50a !important;
+}
+#urlbar-background {
+    outline: 1px solid #e5a50a !important;
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Firefox whose localhost is the dev PC: every request goes through the
+# remote-dev-tunnel SOCKS proxy (see firefox/user.js in this directory).
+profile="$HOME/.local/share/remote-dev/firefox"
+
+if ! systemctl --user is-active -q remote-dev-tunnel.service; then
+    systemctl --user start remote-dev-tunnel.service
+    sleep 1
+    systemctl --user is-active -q remote-dev-tunnel.service ||
+        notify-send -u critical "remote-dev" "SSH tunnel to the dev PC is down (journalctl --user -u remote-dev-tunnel)"
+fi
+
+[ $# -eq 0 ] && set -- "http://localhost:7777/"
+exec firefox --profile "$profile" --name remote-dev-firefox "$@"
