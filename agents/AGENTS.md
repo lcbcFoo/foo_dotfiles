@@ -3,32 +3,22 @@
 I often work from another machine over SSH, in a browser whose `localhost` is
 this machine. `file://` links and windows opened on this screen don't reach me.
 
-## Showing things
-
 - Dev servers: start them normally and give me the `http://localhost:PORT` URL.
-  No need to bind 0.0.0.0.
-- Files to look at (HTML, PDF, SVG, images): `~/.local/bin/devpreview <file>`
-  prints the URL (file under `~` or `/tmp`; HTML reloads itself on change).
-- Screenshots: `~/.local/bin/devshot URL out.png [--viewport 390x844]`. You
-  don't need to view a screenshot yourself to show it to me.
+- Files to look at: `~/.local/bin/devpreview <file>` prints the URL.
+- Screenshots / clips: `~/.local/bin/devshot URL out.png` (`--video out.webm`).
+  You don't need to view them yourself to show them to me.
 
 ## Asking me to decide or review
 
-When you need my decision or review on something longer than a few lines (a
-plan, options, a diff, screens, findings), don't paste it in chat and don't
-write HTML. Use `~/.local/bin/devreview` (`devreview --help` once for the
-format):
+Anything longer than a few lines (options, screens, a lab, a plan, a diff) goes
+through `~/.local/bin/devreview` (`devreview --help` once): a small JSON of
+cards with fixed templates (pick, compare, stage, triage, approve, ask), visuals
+as real renders (`shot`, `record`, `live`), never pasted text or hand-made HTML.
+Keep text short; I'd rather see than read. Run `devreview --targets` first: the
+project's labs and pages are listed there, so you don't need to read code to
+capture them. When you add a lab or reviewable page, add it to the project's
+`.devreview.json`.
 
-- one question: `devreview -q "Ship this change?" --preset approve --diff HEAD~1`
-- more: write a small JSON (questions with choices, context from markdown files,
-  `diff` and `shot` blocks so you never re-print diffs or describe screens) and
-  run `devreview file.json`.
-
-A quick yes/no that needs no context can stay in chat. Show visual options as
-real renders (`shot` of a scratch page), not drawn mockups, and stop any
-scratch server you started for them.
-
-Give me the printed URL and a one-line summary, then end your turn. My answer
-comes back pasted, starting with `review <id>`. Ask only for real decisions,
-never for status; a line per item beats a paragraph. If you can't run commands
-or write files, ask in chat instead.
+Give me the printed URL and one line, then end your turn. My answer comes back
+pasted, starting with `review <id>`. Quick yes/no questions can stay in chat.
+Stop any scratch server you started just for a review.

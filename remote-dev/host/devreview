@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""devreview — ask the operator to decide something in the remote-dev browser.
+"""devreview — ask the operator to decide something in the remote-dev browser (spec v2).
 
     devreview FILE.json                     validate, build, print URL
-    devreview -q "Question?" [-c LABEL]... [--preset approve|triage|check|yesno]
-              [--title T] [--ask A] [--md FILE] [--image FILE] [--shot URL] [--diff ARGS]
-    devreview --check FILE.json             validate only
+    devreview --check FILE.json             validate only; prints the resolved grid of generated cells
+    devreview --targets [NAME] [--repo DIR] list the project's reviewable targets (NAME: in full)
+    devreview -q "Question?" -c A -c B      one `ask` card [--preset yesno|approve|check|triage] [--title T]
     devreview --help                        the agent-facing guide
 
-Builds /tmp/devreview/<id>/ (review.json plus copied images), served by devfiles at
-http://localhost:7777/tmp/devreview/<id>/. Contract: remote-dev/review-spec.md.
+Builds /tmp/devreview/<id>/ (review.json plus media copied in as m-<n>.<ext>), served by
+devfiles at http://localhost:7777/tmp/devreview/<id>/. Contract: remote-dev/review-spec.md
+(v2, and "Targets (v2.1)": cards generated from the project's .devreview.json).
 """
 
 from __future__ import annotations
@@ -21,100 +22,304 @@ import secrets
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from difflib import get_close_matches
+from urllib.parse import quote, unquote, urlsplit
 
 PORT = 7777
 ROOT = Path("/tmp/devreview")
 DEVSHOT = Path("~/.local/bin/devshot").expanduser()
 ID_RE = re.compile(r"[a-z0-9-]{1,40}")
-VIEWPORT_RE = re.compile(r"\d{2,5}x\d{2,5}")
-IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp", "svg"}
-TEXT_EXT = {".md", ".txt", ".log"}
+VIEWPORT_RE = re.compile(r"(\d{2,5})x(\d{2,5})")
+IMAGE_EXT, VIDEO_EXT, TEXT_EXT = {"png", "jpg", "jpeg", "gif", "webp", "svg"}, {"webm", "mp4"}, {".md", ".txt"}
+MAX_JSON, MAX_IMAGE, MAX_VIDEO, MAX_FILE, MAX_DIFF = (2 << 20), (10 << 20), (50 << 20), 200 * 1024, 300 * 1024
+MAX_MORE = 1500
 PRESETS = {
-    "approve": [("approve", "Approve"), ("revise", "Revise")],
-    "triage": [("now", "Do now"), ("later", "Later"), ("skip", "Skip")],
-    "check": [("ok", "Looks right"), ("wrong", "Wrong")],
-    "yesno": [("yes", "Yes"), ("no", "No")],
+    "yesno": ["yes", "no"],
+    "approve": ["approve", "revise"],
+    "check": ["ok", "wrong"],
+    "triage": ["now", "later", "skip"],
 }
-MAX_JSON, MAX_IMAGE, MAX_FILE, MAX_DIFF = 2 * 1024 * 1024, 10 * 1024 * 1024, 200 * 1024, 300 * 1024
-BLOCK_KEYS = {
-    "md": {"md"}, "file": {"file"}, "image": {"image", "caption"}, "diff": {"diff", "cwd"},
-    "shot": {"shot", "viewport", "full_page", "wait_for", "caption"},
+MEDIA_KINDS = ("image", "video", "shot", "record", "live")
+# extra media key -> the media kinds it is valid with
+MEDIA_EXTRA = {"viewport": {"shot", "record", "live"}, "wait_for": {"shot", "record"}, "wait_ms": {"shot", "record"},
+               "selector": {"shot", "record"},
+               "full_page": {"shot"}, "seconds": {"record"}, "css": {"shot", "record"}}
+MEDIA_KEYS = set(MEDIA_KINDS) | set(MEDIA_EXTRA)
+COMMON = {"template", "q", "id", "more"}
+# targets (v2.1): a DELTA changes one generated cell; DELTA_ONLY keys mean nothing on explicit media
+DELTA_KEYS = {"params", "path", "viewport", "as", "seconds", "wait_for", "wait_ms", "css", "port", "selector"}
+DELTA_ONLY = {"params", "path", "as", "port"}
+AS_KINDS = ("shot", "record", "live")
+TARGET_KEYS = {"about", "url", "port", "start", "viewport", "wait_for", "wait_ms", "params", "path", "paths", "seconds", "selector"}
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# which templates generate media from a target
+GENERATED = {"pick", "compare", "stage", "triage"}
+# template -> (slot keys, required slot keys)
+TEMPLATES = {
+    "pick": ({"options", "recommend"}, {"options"}),
+    "compare": ({"views", "variants", "baseline", "recommend"}, {"views", "variants"}),
+    "stage": ({"scenarios", "variants", "recommend"}, {"scenarios", "variants"}),
+    "triage": ({"items"}, {"items"}),
+    "approve": ({"points", "diff", "doc"}, {"points"}),
+    "ask": ({"questions"}, {"questions"}),
 }
-SHOT_KEYS = {"shot", "viewport", "full_page", "wait_for"}
 
 HELP = """\
-devreview — put a decision in front of the operator, then end your turn.
+devreview — put a decision in front of the operator as a deck of one-screen cards, then end your turn.
+The operator wants SHORT TEXT AND VISUALS. The word limits below are enforced: too long is an error.
+This help is all you need; don't read the script. Show visual options as real renders (shot/record/live), not drawn mockups.
 
-Use it when you need the operator to choose, approve or answer something that
-is easier to judge with a plan, screenshots or a diff beside it. Do not use it
-for yes/no questions you can ask in plain text.
-This help is all you need; don't read the script. Show visual options as real
-renders (devshot / `shot` of a scratch page or file:// HTML), not drawn mockups.
+  devreview FILE.json                       build and print the URL (--check: validate only)
+  devreview -q "SQLite or Postgres?" -c SQLite -c Postgres      one ask card (or --preset yesno|approve|check|triage)
+Give the operator the URL and end your turn. Errors: exit 1, one line per problem naming the JSON path.
 
-  devreview FILE.json        validate, build, print the URL (--check: validate only)
-  devreview -q "Question?" [-c LABEL]... [--preset approve|triage|check|yesno]
-            [--title T] [--ask A] [--md FILE] [--image FILE] [--shot URL] [--diff ARGS]
+{"title": <=6 words, "cards": [1..12 cards, shown in order]}
+CARD  {"template", "q": <=12 words, "id"?, "more"?: markdown <=1500 chars behind an (i), ...the template's slots}
+  "label" = <=3 words and <=24 chars everywhere. Slot ids default to a slug of the label ("Dark band" = dark-band);
+  cards c1.., points p1.., questions q1... recommend takes an id.
+MEDIA exactly one key per slot: "image": "a.png" | "video": "a.webm" (.mp4, <=50MB) | "shot": URL | "record": URL |
+  "live": "http://localhost:5173/" (embedded; localhost or 127.0.0.1 only). File paths are relative to the JSON file.
+  shot/record/live: "viewport": "390x844" (default 1280x800). shot/record: "selector": CSS (capture one element,
+  e.g. a phone mock), "wait_for": CSS, "wait_ms": N (games/animations that fade in; file:// URLs work).
+  shot: "full_page": true. record: "seconds": 1..20 (default 6). Below, U/U2 stand for URL strings, L for a localhost URL.
 
-Give the operator the printed URL and end your turn. They answer in the browser
-and paste a reply that starts with "review <id>". Nothing is sent back otherwise.
-Errors: exit 1, one line per problem on stderr naming the JSON path; nothing is made.
+pick: the operator chooses 1 of 2..6 options; tradeoff <=8 words; media optional
+  {"template":"pick","q":"Which header?","recommend":"dark-band","options":[
+    {"label":"Classic","tradeoff":"safe, dull","shot":U},{"label":"Dark band","image":"b.png"}]}
+compare: 1 of 2..5 variants, each seen in 1..3 views (view label <=2 words); optional dimmed baseline, not pickable
+  {"template":"compare","q":"Which card style?","views":[{"label":"Desktop"},{"label":"Phone"}],"variants":[
+    {"label":"A","cells":[{"shot":U},{"shot":U,"viewport":"390x844"}]},{"label":"B","cells":[{"image":"b1.png"},{"live":L}]}],
+   "baseline":{"label":"Today","cells":[{"shot":U},{"shot":U2}]}}          (cells: one media per view, in order)
+stage: a variant (variants 1..5) plus ok/wrong per scenario (1..6, label <=4 words); cells: one media per scenario
+  {"template":"stage","q":"Is the glow right?","scenarios":[{"label":"Hoplite"}],"variants":[{"label":"Short","cells":[{"record":U}]}]}
+triage: ok/wrong per item; 1..40 items, media required
+  {"template":"triage","q":"Which screens look right?","items":[{"label":"Inicio","shot":U},{"label":"Casa","shot":U2}]}
+approve: approve/revise overall plus a note per point; 1..5 points (text <=12 words); optional diff, doc (.md/.txt <=200KB)
+  {"template":"approve","q":"Ship this plan?","points":[{"text":"Split into two PRs"}],"diff":{"args":"HEAD~1","cwd":"~/proj"},"doc":"PLAN.md"}
+ask: 1..8 questions, each with 2..6 string choices or a preset (yesno approve check triage); per-question recommend
+  {"template":"ask","q":"Two quick calls","questions":[{"q":"Add dark mode?","choices":"yesno"},
+    {"id":"db","q":"Which DB?","choices":["SQLite","Postgres"],"recommend":"sqlite"}]}
 
-INPUT (paths relative to the JSON file, ~ ok)
-  title      required, <= 120      ask       required, <= 2000 (what to decide)
-  context    optional, <= 20 blocks, shown in order above the questions:
-    {"md": "markdown"}                          <= 20000 chars
-    {"file": "PLAN.md"}                         .md/.txt/.log, <= 200 KB
-    {"image": "a.png", "caption": "..."}        png jpg gif webp svg, <= 10 MB
-    {"shot": "http://localhost:5173/", "viewport": "390x844", "caption": "...",
-     "full_page": true, "wait_for": "CSS"}      devreview runs devshot (default 1280x800)
-    {"diff": "HEAD~1", "cwd": "~/proj"}         git diff ARGS in cwd; "" = working tree;
-                                                empty diff is an error; capped 300 KB
-  questions  required, 1..30: {id, title <= 300, detail <= 2000 md (optional),
-             choices, recommend (optional choice id)}
-  ids        [a-z0-9-]{1,40}; question ids unique; choice ids unique per question
-  choices    0..8 of {id, label, note <= 300 (opt), image or shot (opt)}; 0 = note-only
-             question. Or a preset string:
-               approve  approve/revise      triage  now/later/skip
-               check    ok/wrong            yesno   yes/no
+TARGETS a project lists its pages and labs in .devreview.json (git root); never hand-write their URLs.
+  1. devreview --targets: one line per target (name, about, params); --targets NAME for one in full.
+  2. Card: "target": NAME, "as": "shot"|"record"|"live" (default shot), plus DELTA keys as the card's base.
+  3. Slots that show media (pick option, triage item, compare/stage view, scenario, variant) may then omit MEDIA and
+     give a DELTA; compare/stage need no "cells": the grid is generated. DELTA keys: "params": {"hero":"oracle"} (merged;
+     declared names and values only), "path", "viewport", "as", "seconds", "wait_for", "wait_ms", "css", "port".
+     Cell = card base + view/scenario delta + variant delta; a row and column must not set the same key. MEDIA wins.
+  4. devreview --check FILE.json prints the resolved grid, one line per cell: c1 ember/hoplite record URL 1280x720
+  {"template":"stage","q":"Is the glow right?","target":"battle-lab","as":"record","scenarios":[
+    {"label":"Hoplite","params":{"hero":"hoplite"}},{"label":"Oracle","params":{"hero":"oracle"}}],"variants":[
+    {"label":"Ember","params":{"aura":"ember"}},{"label":"Short","params":{"aura":"ember"},"css":"short.css"}]}
+  "css": a stylesheet injected before capture. Such a variant is an EXPERIMENT (flagged on the page), not the real
+  implementation; say so in "more". Exit 1 on unknown target, undeclared param or value, nothing listening on the port
+  (the error prints the target's start command), devshot failure, or HTTP >= 400. Page console errors show as a warning.
 
-REPLY (the operator pastes this; one line per question, in order)
-  review r-k3f9q2: Checkout redesign
-  - layout: a
-  - plan: revise — split step 3 into two PRs
-  - copy: (unanswered)
-  - naming: — call it "basket"        (note, no choice)
-  note: ship the mobile one first     (optional overall note)
-
-ONE-LINER (single question, id "q"; -c labels become slugged ids)
-  devreview -q "Use SQLite or Postgres?" -c "Use SQLite" -c "Use Postgres" --diff HEAD~1
-
-EXAMPLE review.json
-  {"title": "Checkout redesign", "ask": "Pick a layout and approve the plan",
-   "context": [{"file": "PLAN.md"},
-               {"shot": "http://localhost:5173/cart", "viewport": "390x844", "caption": "Today"},
-               {"diff": "HEAD~1", "cwd": "~/proj"}],
-   "questions": [
-     {"id": "layout", "title": "Which layout?", "recommend": "a",
-      "choices": [{"id": "a", "label": "Single column", "image": "a.png"},
-                  {"id": "b", "label": "Two columns", "shot": "http://localhost:5173/?v=b"}]},
-     {"id": "plan", "title": "The plan above", "choices": "approve"},
-     {"id": "naming", "title": "Naming concerns?"}]}
+REPLY the operator pastes one block per card, in order ("— text" is a note, "pin" marks a spot on media):
+  review r-k3f9q2: Bakery header
+  c1 pick: dark-band — logo bigger
+    pin dark-band @62,40: logo too small          (pin target/view, @x,y in %; video adds @m:ss)
+  c2 compare: (unanswered)
+  c3 stage: b · hoplite ok · oracle wrong — glow too long
+  c4 triage: ok inicio casa · wrong jogo (cramped) · todo premium
+  c5 approve: revise · p2 ✎ split in two
+  c6 ask: q1 yes · q2 (unanswered) · db sqlite
+  note: ship the mobile one first
 """
 
 
-class Build:
-    """One review under construction: collects problems and copies images into `out`."""
+def git_out(d: Path, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(d), *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
-    def __init__(self, out: Path, base: Path, capture: bool = True):
+
+def is_int(v, lo: int, hi: int) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+
+class Proj:
+    """The checkout (git toplevel of the cwd, or --repo DIR) whose .devreview.json declares the targets."""
+
+    def __init__(self, repo: str | None = None):
+        self.given = repo is not None
+        self.dir = Path(repo).expanduser() if repo else Path.cwd()
+        top = git_out(self.dir, "rev-parse", "--show-toplevel") if self.dir.is_dir() else None
+        self.git_root = Path(top) if top else None
+        self.root = self.git_root or (self.dir.resolve() if self.given and self.dir.is_dir() else None)
+        self.cache: tuple[dict | None, list[str]] | None = None
+
+    @property
+    def file(self) -> Path | None:
+        return self.root / ".devreview.json" if self.root else None
+
+    def source(self) -> dict | None:
+        """{repo, branch, commit, dirty} of the checkout, or None outside git."""
+        if not self.git_root:
+            return None
+        src: dict = {"repo": str(self.git_root), "branch": git_out(self.git_root, "branch", "--show-current") or "HEAD"}
+        if commit := git_out(self.git_root, "rev-parse", "--short", "HEAD"):
+            src["commit"] = commit
+        src["dirty"] = bool(git_out(self.git_root, "status", "--porcelain"))
+        return src
+
+    def load(self) -> tuple[dict | None, list[str]]:
+        if self.cache is None:
+            self.cache = self.read()
+        return self.cache
+
+    def read(self) -> tuple[dict | None, list[str]]:
+        f = self.file
+        if f is None:
+            return None, [f"{self.dir}: not inside a git repository, so there is no .devreview.json; run from the project or pass --repo DIR"]
+        if not f.is_file():
+            return None, [f"{f}: not found (a project lists its targets in .devreview.json at its git root)"]
+        try:
+            doc = json.loads(f.read_text(encoding="utf-8"))
+        except OSError as e:
+            return None, [f"{f}: cannot read: {e.strerror}"]
+        except ValueError as e:
+            return None, [f"{f}: invalid JSON: {e}"]
+        errs: list[str] = []
+        err = lambda k, m: errs.append(f"{f}: {k}: {m}")
+        if not isinstance(doc, dict):
+            return None, [f"{f}: must be an object with version and targets"]
+        for k in sorted(set(doc) - {"version", "targets"}):
+            err(k, "unknown key (allowed: version, targets)")
+        if doc.get("version") != 1:
+            err("version", "required, must be 1")
+        ts = doc.get("targets")
+        if not isinstance(ts, dict) or not ts:
+            err("targets", "must be an object of named targets")
+            return None, errs
+        for name, t in ts.items():
+            k = f"targets.{name}"
+            if not ID_RE.fullmatch(name):
+                err(k, "target name must match [a-z0-9-]{1,40}")
+            if not isinstance(t, dict):
+                err(k, "must be an object")
+                continue
+            for x in sorted(set(t) - TARGET_KEYS):
+                err(f"{k}.{x}", f"unknown key (allowed: {', '.join(sorted(TARGET_KEYS))})")
+            for x in ("about", "url"):
+                if not isinstance(t.get(x), str) or not t[x].strip():
+                    err(f"{k}.{x}", "required, must be a string")
+            if isinstance(t.get("about"), str) and len(t["about"].split()) > 12:
+                err(f"{k}.about", f"{len(t['about'].split())} words, max 12")
+            if isinstance(t.get("url"), str):
+                if not re.match(r"(https?|file)://", t["url"]):
+                    err(f"{k}.url", "must start with http://, https:// or file://")
+                for ph in sorted(set(re.findall(r"\{(\w*)\}", t["url"])) - {"port", "repo", "path"}):
+                    err(f"{k}.url", f"unknown placeholder {{{ph}}} (use {{port}}, {{repo}}, {{path}})")
+            if "port" in t and not is_int(t["port"], 1, 65535):
+                err(f"{k}.port", "must be a whole number from 1 to 65535")
+            if "seconds" in t and not is_int(t["seconds"], 1, 20):
+                err(f"{k}.seconds", "must be a whole number from 1 to 20")
+            if "wait_ms" in t and not is_int(t["wait_ms"], 0, 10000):
+                err(f"{k}.wait_ms", "must be a whole number of milliseconds from 0 to 10000")
+            if "viewport" in t and not (isinstance(t["viewport"], str) and VIEWPORT_RE.fullmatch(t["viewport"])):
+                err(f"{k}.viewport", 'must look like "390x844"')
+            for x in ("start", "wait_for", "path", "selector"):
+                if x in t and (not isinstance(t[x], str) or not t[x].strip()):
+                    err(f"{k}.{x}", "must be a non-empty string")
+            ps = t.get("params", {})
+            if not isinstance(ps, dict):
+                err(f"{k}.params", 'must be an object: {"name": ["allowed", ...]} ([] = any string)')
+            else:
+                for pn, vals in ps.items():
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]+", pn):
+                        err(f"{k}.params.{pn}", "param name must be letters, digits, _ . -")
+                    if not isinstance(vals, list) or not all(isinstance(x, str) and x for x in vals):
+                        err(f"{k}.params.{pn}", "must be a list of non-empty strings ([] = any string)")
+            paths = t.get("paths")
+            if "paths" in t and (not isinstance(paths, list) or not paths or not all(isinstance(x, str) and x for x in paths)):
+                err(f"{k}.paths", "must be a non-empty list of path strings")
+            elif paths and isinstance(t.get("path"), str) and t["path"] not in paths:
+                err(f"{k}.path", f"default must be one of paths: {', '.join(paths)}")
+        return (None if errs else ts), errs
+
+    def lines(self, ts: dict, only: str = "") -> list[str]:
+        """Discovery lines. Compact by default (name, about, params with long value lists shortened);
+        `--targets NAME` prints that target in full: url, defaults and every allowed value."""
+        if only and only not in ts:
+            return [f"no target {only!r}; have: {', '.join(ts)}"]
+        out = []
+        for name, t in ts.items():
+            if only and name != only:
+                continue
+            vals = {k: v for k, v in t.get("params", {}).items()}
+            if t.get("paths"):
+                vals["path"] = t["paths"]
+            params = " ".join(f"{k}={values(v, full=bool(only))}" for k, v in vals.items()) or "none"
+            if only:
+                defaults = " ".join(f"{k}={t[k]}" for k in ("port", "path", "viewport", "selector", "wait_for", "wait_ms", "seconds") if k in t)
+                out.append(f"{name}: {t['about']} | {t['url']} | {defaults or 'no defaults'} | params: {params}"
+                           + (f" | start: {t['start']}" if t.get("start") else ""))
+            else:
+                out.append(f"{name}: {t['about']} | {params}")
+        if not only and out:
+            out.append("(devreview --targets NAME: full values, url and defaults)")
+        return out
+
+
+def values(v: list, full: bool) -> str:
+    """'*' for any string, 'a..b' for a run of integers, else the list, shortened unless full."""
+    if not v:
+        return "*"
+    if len(v) > 3 and all(x.lstrip("-").isdigit() for x in v):
+        n = [int(x) for x in v]
+        if n == list(range(n[0], n[0] + len(n))):
+            return f"{n[0]}..{n[-1]}"
+    if full or len(v) <= 6:
+        return "|".join(v)
+    return "|".join(v[:4]) + f"|…(+{len(v) - 4})"
+
+
+class Ctx:
+    """The target of the card being built: its spec (None when it could not be loaded) and the card's base delta."""
+
+    def __init__(self, name: str, spec: dict | None, repo: str):
+        self.name, self.spec, self.repo, self.base = name, spec, repo, {}
+
+
+class Job:
+    """One devshot run (a shot or a recording), shared by every slot that asks for the same thing."""
+
+    def __init__(self, kind: str, path: str, url: str, name: str, cmd: list[str], vp: str):
+        self.kind, self.path, self.url, self.name, self.cmd, self.vp = kind, path, url, name, cmd, vp
+        self.err: str | None = None
+        self.size: tuple[int, int] | None = None
+        self.evidence: dict | None = None      # {"count", "first"}: page errors and failed requests devshot saw
+
+
+class Build:
+    """One review under construction: collects problems, copies media into `out`, queues devshot runs."""
+
+    def __init__(self, out: Path, base: Path, capture: bool = True, proj: Proj | None = None):
         self.out, self.base, self.capture = out, base, capture
+        self.proj = proj or Proj()
+        self.ctx: Ctx | None = None                # target of the card being built
+        self.cid = "c?"
+        self.deltas: dict[str, dict] = {}          # slot path -> its validated DELTA (views, scenarios, ...)
+        self.grid: list[str] = []                  # --check lines, one per generated cell
+        self.ports: dict[tuple, tuple] = {}        # (host, port) -> (path, target, start hint) to probe before capturing
+        self.origin: tuple[str, str | None] | None = None
+        self.proj_failed = False
         self.errs: list[str] = []
-        self.images = 0
-        self.seen: dict[str, str] = {}
+        self.files = 0
+        self.seen: dict[str, str] = {}            # resolved source path -> name in the review dir
+        self.jobs: dict[tuple, Job] = {}
+        self.pending: list[tuple[dict, Job]] = []  # media dicts waiting for their job's size
 
     def err(self, path: str, msg: str) -> None:
         self.errs.append(f"{path}: {msg}")
@@ -125,24 +330,42 @@ class Build:
 
     # --- primitives
 
-    def text(self, v, path, hi, required=True) -> str | None:
+    def words(self, v, path, hi, chars=None) -> str | None:
         if not isinstance(v, str):
             self.err(path, "must be a string")
-        elif required and not v.strip():
+            return None
+        s = " ".join(v.split())
+        if not s:
             self.err(path, "must not be empty")
-        elif len(v) > hi:
-            self.err(path, f"too long ({len(v)} chars; at most {hi})")
+            return None
+        n, ok = len(s.split()), True
+        if n > hi:
+            self.err(path, f'{n} words, max {hi} (cut {n - hi}): "{s}"')
+            ok = False
+        if chars and len(s) > chars:
+            self.err(path, f'{len(s)} chars, max {chars} (cut {len(s) - chars}): "{s}"')
+            ok = False
+        return s if ok else None
+
+    def label(self, v, path, hi=3) -> str | None:
+        return self.words(v, path, hi, 24)
+
+    def more(self, v, path) -> str | None:
+        if not isinstance(v, str) or not v.strip():
+            self.err(path, "must be a non-empty markdown string")
+        elif len(v) > MAX_MORE:
+            self.err(path, f"{len(v)} chars, max {MAX_MORE} (cut {len(v) - MAX_MORE})")
         else:
             return v
         return None
 
     def obj(self, v, path, allowed, required=()) -> bool:
         if not isinstance(v, dict):
-            self.err(path, "must be an object")
+            self.err(path or "review", "must be an object")
             return False
         dot = f"{path}." if path else ""
         for k in sorted(set(v) - set(allowed)):
-            self.err(f"{dot}{k}", "unknown field")
+            self.err(f"{dot}{k}", f"unknown key (allowed: {', '.join(sorted(allowed))})")
         for k in required:
             if k not in v:
                 self.err(f"{dot}{k}", "required")
@@ -154,145 +377,494 @@ class Build:
             return None
         return v
 
+    def items(self, v, path, lo, hi, make, ids="slug", noun="items") -> list[dict] | None:
+        """Validate a list of lo..hi slots; `make(item, path)` returns the slot without its id."""
+        if not isinstance(v, list):
+            self.err(path, "must be a list")
+            return None
+        n = len(v)
+        if not lo <= n <= hi:
+            self.err(path, f"has {n} {noun}, need {lo}..{hi} ({f'add {lo - n}' if n < lo else f'remove {n - hi}'})")
+            return None
+        out: list[dict] = []
+        seen: dict[str, int] = {}
+        for i, x in enumerate(v):
+            p = f"{path}[{i}]"
+            slot = make(x, p)
+            if slot is None:
+                continue
+            if "id" in x:
+                sid = self.ident(x["id"], f"{p}.id")
+            elif ids == "slug":
+                sid = slug(slot["label"])
+                if not sid:
+                    self.err(p, "label has no letters or digits to make an id from; give an explicit id")
+            else:
+                sid = f"{ids}{i + 1}"
+            if sid is None or not sid:
+                continue
+            if sid in seen:
+                self.err(f"{p}.id" if "id" in x else f"{p}.label",
+                         f'duplicate id "{sid}" (same as {path}[{seen[sid]}]); give one an explicit id')
+                continue
+            seen[sid] = i
+            out.append({"id": sid, **slot})
+        return out
+
+    def pick_id(self, v, path, ids: list[str], what: str) -> str | None:
+        if isinstance(v, str) and v in ids:
+            return v
+        self.err(path, f"{v!r} matches no {what} id (use one of: {', '.join(ids) or 'none'})")
+        return None
+
     # --- media
 
     def next_name(self, ext: str) -> str:
-        self.images += 1
-        return f"img-{self.images}.{ext}"
+        self.files += 1
+        return f"m-{self.files}.{ext}"
 
-    def image(self, v, path) -> str | None:
-        if not isinstance(v, str) or not v:
-            self.err(path, "must be a file path")
+    def media(self, d: dict, path, required=False) -> dict | None:
+        """MEDIA keys of `d` -> {kind, src[, w, h]}. Keys outside MEDIA are the caller's business."""
+        kinds = [k for k in MEDIA_KINDS if k in d]
+        if len(kinds) != 1:
+            if kinds or required:
+                self.err(path, "needs exactly one of " + ", ".join(MEDIA_KINDS) + (f" (got {', '.join(kinds)})" if kinds else "")
+                         + ('; or set "target" on the card and give a DELTA (devreview --targets)' if required and not kinds and self.ctx is None else ""))
             return None
-        src = self.path(v)
-        ext = src.suffix.lower().lstrip(".")
-        if ext not in IMAGE_EXT:
-            self.err(path, f"unsupported image type {src.suffix or '(none)'!r}; use {', '.join(sorted(IMAGE_EXT))}")
-        elif not src.is_file():
-            self.err(path, f"no such file: {v}")
-        elif src.stat().st_size > MAX_IMAGE:
-            self.err(path, f"image is {src.stat().st_size // 1024} KB; at most {MAX_IMAGE // 1024 // 1024} MB")
-        else:
-            key = str(src.resolve())
-            if key not in self.seen:
-                name = self.next_name(ext)
-                try:
-                    shutil.copyfile(src, self.out / name)
-                except OSError as e:
-                    self.err(path, f"cannot read {v}: {e.strerror}")
-                    return None
-                self.seen[key] = name
-            return self.seen[key]
-        return None
-
-    def shot(self, b: dict, path) -> str | None:
-        url, vp = b["shot"], b.get("viewport", "1280x800")
-        if not isinstance(url, str) or not re.match(r"https?://\S+$", url):
-            self.err(f"{path}.shot", "must be an http(s) URL")
-        if not isinstance(vp, str) or not VIEWPORT_RE.fullmatch(vp):
-            self.err(f"{path}.viewport", "must look like 390x844")
-        if "full_page" in b and not isinstance(b["full_page"], bool):
+        kind, v, ok = kinds[0], d[kinds[0]], True
+        for k, kinds_ok in MEDIA_EXTRA.items():
+            if k in d and kind not in kinds_ok:
+                self.err(f"{path}.{k}", f"only valid with {', '.join(sorted(kinds_ok))}, not {kind}")
+                ok = False
+        if not ok:
+            return None
+        if kind in ("image", "video"):
+            return self.local(kind, v, f"{path}.{kind}")
+        vp = d.get("viewport", "1280x800")
+        m = VIEWPORT_RE.fullmatch(vp) if isinstance(vp, str) else None
+        if not m:
+            self.err(f"{path}.viewport", 'must look like "390x844"')
+            ok = False
+        if "selector" in d and not self.words(d["selector"], f"{path}.selector", 10**6, 300):
+            ok = False
+        if "wait_for" in d and not self.words(d["wait_for"], f"{path}.wait_for", 10**6, 300):
+            ok = False
+        wait_ms = d.get("wait_ms", 0)
+        if "wait_ms" in d and (not isinstance(wait_ms, int) or isinstance(wait_ms, bool) or not 0 <= wait_ms <= 10000):
+            self.err(f"{path}.wait_ms", "must be a whole number of milliseconds from 0 to 10000")
+            ok = False
+        css = self.css_file(d["css"], f"{path}.css") if "css" in d else None
+        if "css" in d and css is None:
+            ok = False
+        if "full_page" in d and not isinstance(d["full_page"], bool):
             self.err(f"{path}.full_page", "must be true or false")
-        if "wait_for" in b:
-            self.text(b["wait_for"], f"{path}.wait_for", 300)
-        if self.errs:
+            ok = False
+        secs = d.get("seconds", 6)
+        if "seconds" in d and (not isinstance(secs, int) or isinstance(secs, bool) or not 1 <= secs <= 20):
+            self.err(f"{path}.seconds", "must be a whole number from 1 to 20")
+            ok = False
+        if kind == "live":
+            if not self.live_url(v, f"{path}.live") or not ok:
+                return None
+            return {"kind": "live", "src": v, "w": int(m[1]), "h": int(m[2])}
+        if not isinstance(v, str) or urlsplit(v).scheme not in ("http", "https", "file") or not urlsplit(v).path + urlsplit(v).netloc:
+            self.err(f"{path}.{kind}", "must be an http(s) or file URL")
+            ok = False
+        if not ok:
             return None
         if not DEVSHOT.exists():
-            self.err(f"{path}.shot", f"devshot is not installed ({DEVSHOT})")
+            self.err(f"{path}.{kind}", f"devshot is not installed ({DEVSHOT})")
             return None
-        name = self.next_name("png")
-        if not self.capture:
-            return name
-        cmd = [str(DEVSHOT), url, str(self.out / name), "--viewport", vp]
-        if b.get("full_page"):
-            cmd.append("--full-page")
-        if b.get("wait_for"):
-            cmd += ["--wait-for", b["wait_for"]]
+        u = urlsplit(v)
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        except subprocess.TimeoutExpired:
-            self.err(f"{path}.shot", "devshot timed out after 180s")
-            return None
-        out = self.out / name
-        if r.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-            why = devshot_error(r)
-            self.err(f"{path}.shot", f"devshot failed for {url}: {why}")
-            return None
-        if out.stat().st_size > MAX_IMAGE:
-            self.err(f"{path}.shot", f"screenshot is larger than {MAX_IMAGE // 1024 // 1024} MB")
-            return None
-        return name
+            port = u.port or {"http": 80, "https": 443}.get(u.scheme)
+        except ValueError:
+            port = None
+        if port and u.hostname:
+            where = path if self.origin else f"{path}.{kind}"
+            self.ports.setdefault((u.hostname, port), (where, *(self.origin or (None, None))))
+        key = (kind, v, vp, d.get("wait_for"), wait_ms, bool(d.get("full_page")), secs if kind == "record" else 0, css, d.get("selector"))
+        job = self.jobs.get(key)
+        if job is None:
+            name = self.next_name("png" if kind == "shot" else "webm")
+            cmd = [str(DEVSHOT)] + (["--video"] if kind == "record" else []) + [v, str(self.out / name)]
+            if kind == "record":
+                cmd += ["--seconds", str(secs)]
+            cmd += ["--viewport", vp]
+            if kind == "shot" and d.get("full_page"):
+                cmd.append("--full-page")
+            if d.get("wait_for"):
+                cmd += ["--wait-for", d["wait_for"]]
+            if d.get("selector"):
+                cmd += ["--selector", d["selector"]]
+            if wait_ms:
+                cmd += ["--wait-ms", str(wait_ms)]
+            if css:
+                cmd += ["--css", str(css)]
+            job = self.jobs[key] = Job(kind, f"{path}.{kind}", v, name, cmd, vp)
+        out = {"kind": "image" if kind == "shot" else "video", "src": job.name, "url": v}
+        if css:
+            out["experiment"] = True
+        self.pending.append((out, job))
+        return out
 
-    def media(self, b: dict, path) -> str | None:
-        return self.image(b["image"], f"{path}.image") if "image" in b else self.shot(b, path)
-
-    # --- context blocks
-
-    def block(self, b, path) -> dict | None:
-        if not isinstance(b, dict):
-            self.err(path, "must be an object")
-            return None
-        kinds = [k for k in BLOCK_KEYS if k in b]
-        if len(kinds) != 1:
-            self.err(path, "needs exactly one of: " + ", ".join(BLOCK_KEYS))
-            return None
-        kind = kinds[0]
-        if not self.obj(b, path, BLOCK_KEYS[kind]):
-            return None
-        if kind == "md":
-            t = self.text(b["md"], f"{path}.md", 20000)
-            return {"type": "md", "text": t} if t is not None else None
-        if kind == "file":
-            t = self.file_text(b["file"], f"{path}.file")
-            return {"type": "md", "text": t} if t is not None else None
-        if kind == "diff":
-            return self.diff(b, path)
-        src = self.media(b, path)
-        cap = self.text(b["caption"], f"{path}.caption", 300) if "caption" in b else None
-        if src is None:
-            return None
-        return {"type": "image", "src": src, **({"caption": cap} if cap else {})}
-
-    def file_text(self, v, path) -> str | None:
+    def css_file(self, v, path) -> Path | None:
         if not isinstance(v, str) or not v:
-            self.err(path, "must be a file path")
+            self.err(path, "must be a path to a .css file")
             return None
         p = self.path(v)
-        if p.suffix.lower() not in TEXT_EXT:
-            self.err(path, "must be a .md, .txt or .log file")
+        if p.suffix.lower() != ".css":
+            self.err(path, f"must be a .css file, got {p.suffix or '(no extension)'!r}")
         elif not p.is_file():
             self.err(path, f"no such file: {v}")
         elif p.stat().st_size > MAX_FILE:
             self.err(path, f"file is {p.stat().st_size // 1024} KB; at most {MAX_FILE // 1024} KB")
         else:
-            try:
-                text = p.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as e:
-                self.err(path, f"cannot read {v} as UTF-8: {getattr(e, 'strerror', None) or e.reason}")
-                return None
-            if p.suffix.lower() == ".md":
-                return text
-            fence = "`" * max([3] + [len(m) + 1 for m in re.findall(r"`+", text)])
-            return f"{fence}\n{text.rstrip(chr(10))}\n{fence}"
+            return p.resolve()
         return None
 
-    def diff(self, b: dict, path) -> dict | None:
-        args = b["diff"]
-        if not isinstance(args, str):
-            self.err(f"{path}.diff", "must be a string of git diff arguments (\"\" = working tree)")
+    def check_ports(self) -> None:
+        """Before spending browser time: does anything listen where the captures will go?"""
+        for (host, port), (path, tname, start) in self.ports.items():
+            try:
+                socket.create_connection((host, port), timeout=2).close()
+                continue
+            except OSError:
+                pass
+            msg = f"nothing listens on {':' if host in LOCAL_HOSTS else host + ':'}{port}"
+            if tname:
+                msg += f" for target {tname}" + (f"; start it with: {start}" if start else "")
+            self.err(path, msg)
+
+    def live_url(self, v, path) -> bool:
+        try:
+            u = urlsplit(v) if isinstance(v, str) else None
+            port = u.port if u else None
+        except ValueError:
+            u = port = None
+        if not u or u.scheme != "http" or u.hostname not in ("localhost", "127.0.0.1") or u.username or not port:
+            self.err(path, "must be http://localhost:PORT/... or http://127.0.0.1:PORT/... (nothing else is embedded)")
+            return False
+        return True
+
+    def local(self, kind, v, path) -> dict | None:
+        if not isinstance(v, str) or not v:
+            self.err(path, "must be a file path")
             return None
-        cwd = self.path(b["cwd"]) if isinstance(b.get("cwd"), str) and b["cwd"] else None
-        if "cwd" in b and cwd is None:
+        src = self.path(v)
+        ext = src.suffix.lower().lstrip(".")
+        allowed, cap = (IMAGE_EXT, MAX_IMAGE) if kind == "image" else (VIDEO_EXT, MAX_VIDEO)
+        if ext not in allowed:
+            self.err(path, f"unsupported {kind} type {src.suffix or '(none)'!r}; use {', '.join(sorted(allowed))}")
+        elif not src.is_file():
+            self.err(path, f"no such file: {v}")
+        elif src.stat().st_size > cap:
+            self.err(path, f"{kind} is {src.stat().st_size // 1024} KB; at most {cap >> 20} MB")
+        else:
+            try:
+                data = src.read_bytes()
+            except OSError as e:
+                self.err(path, f"cannot read {v}: {e.strerror}")
+                return None
+            size = None
+            if kind == "image":
+                size = image_size(data)
+                if size is None and ext != "svg":
+                    self.err(path, f"{v} is not a valid png, jpeg, gif or webp image")
+                    return None
+                if size is None and ext == "svg" and b"<svg" not in data[:4096].lower():
+                    self.err(path, f"{v} is not an svg image")
+                    return None
+            elif not data:
+                self.err(path, f"{v} is empty")
+                return None
+            key = str(src.resolve())
+            if key not in self.seen:
+                name = self.next_name(ext)
+                (self.out / name).write_bytes(data)
+                self.seen[key] = name
+            m: dict = {"kind": kind, "src": self.seen[key]}
+            if size:
+                m["w"], m["h"] = size
+            return m
+        return None
+
+    def run_jobs(self) -> None:
+        """Run the queued devshot jobs (a few at a time), then fill in sizes. Errors are collected."""
+        if not self.capture or not self.jobs:
+            return
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(self.capture_one, self.jobs.values()))
+        for job in self.jobs.values():
+            if job.err:
+                self.err(job.path, job.err)
+        for m, job in self.pending:
+            if not job.err and job.size:
+                m["w"], m["h"] = job.size
+            if not job.err and job.evidence:
+                m["errors"] = {"count": job.evidence["count"], "first": list(job.evidence["first"])}
+
+    def capture_one(self, job: Job) -> None:
+        out = self.out / job.name
+        try:
+            r = subprocess.run(job.cmd, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            job.err = "devshot timed out after 180s"
+            return
+        if r.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            job.err = f"devshot failed for {job.url}: {devshot_error(r)}"
+            return
+        info = {}
+        for line in reversed(r.stdout.strip().splitlines()):
+            try:
+                info = json.loads(line)
+                break
+            except ValueError:
+                continue
+        status = info.get("status") if isinstance(info, dict) else None
+        if is_int(status, 400, 999):
+            job.err = f"HTTP {status} for {job.url} (the page did not load; fix the URL or the server)"
+            return
+        cap, what = (MAX_IMAGE, "screenshot") if job.kind == "shot" else (MAX_VIDEO, "recording")
+        if out.stat().st_size > cap:
+            job.err = f"{what} is {out.stat().st_size >> 20} MB; at most {cap >> 20} MB"
+            return
+        job.evidence = evidence(info)
+        size = image_size(out.read_bytes()) if job.kind == "shot" else None
+        if not size and isinstance(info, dict) and all(isinstance(info.get(k), int) for k in ("width", "height")):
+            size = (info["width"], info["height"])
+        if not size:
+            m = VIEWPORT_RE.fullmatch(job.vp)
+            size = (int(m[1]), int(m[2])) if m else None
+        job.size = size
+
+    # --- templates
+
+    def slot(self, x, p, allowed, required=("label",), media=None, label_words=3, gen=False, delta=False) -> dict | None:
+        """A labelled slot, optionally with MEDIA keys (media: None = no media, False = optional, True = required).
+        delta: it may carry a target DELTA (a view or scenario); gen: it may omit MEDIA and be generated from one."""
+        delta = delta or gen
+        keys = {"id"} | set(allowed) | (MEDIA_KEYS if media is not None else set()) | (DELTA_KEYS if delta else set()) | ({"target"} if gen else set())
+        if not self.obj(x, p, keys, required):
+            return None
+        s = {"label": self.label(x["label"], f"{p}.label", label_words)}
+        if "tradeoff" in x:
+            s["tradeoff"] = self.words(x["tradeoff"], f"{p}.tradeoff", 8)
+        kind = next((k for k in MEDIA_KINDS if k in x), None)
+        m = None
+        if self.ctx is None:
+            if delta:
+                self.no_target(x, p, kind is not None or gen)
+            m = self.media(x, p, media) if media is not None else None
+        elif kind:
+            for k in sorted(DELTA_ONLY & set(x)):
+                self.err(f"{p}.{k}", f"only for generated media; this slot has its own {kind}")
+            m = self.media(x, p, media)
+        else:
+            card_ctx = self.ctx
+            if gen and "target" in x:
+                self.ctx = self.slot_ctx(x["target"], f"{p}.target")
+            try:
+                d = self.delta(x, p) if self.ctx.spec else {}
+                self.deltas[p] = d
+                if gen:
+                    m = self.cell(p, x.get("id") or slug(s["label"] or ""), [(p, d)])
+            finally:
+                self.ctx = card_ctx
+        if m:
+            s["media"] = m
+        return s if None not in s.values() and (m or not media) else None
+
+    def slot_ctx(self, name, p) -> "Ctx":
+        """A pick option or triage item naming its own target: the card's DELTA re-checked against that target."""
+        ctx = Ctx(str(name), self.target(name, p), str(self.proj.root))
+        if ctx.spec:
+            card, cpath = self.card_raw
+            self.ctx, ctx.base = ctx, {}
+            ctx.base = self.delta(card, cpath)
+        return ctx
+
+    def cells(self, v, path, n, noun) -> list[dict] | None:
+        if not isinstance(v, list):
+            self.err(path, "must be a list of media, one per " + noun)
+            return None
+        if n is not None and len(v) != n:
+            self.err(path, f"has {len(v)} cells, need {n} (one per {noun}, in order)")
+            return None
+        out = [m for i, c in enumerate(v) if self.obj(c, f"{path}[{i}]", MEDIA_KEYS) and (m := self.media(c, f"{path}[{i}]", True))]
+        return out if len(out) == len(v) else None
+
+    def no_target(self, x, p, explicit: bool) -> None:
+        """DELTA keys on a card without `target` (viewport etc. are fine on a slot with its own media)."""
+        for k in sorted(DELTA_KEYS & set(x)):
+            if not (explicit and k in MEDIA_KEYS):
+                self.err(f"{p}.{k}", 'is a target key; set "target" on the card first (devreview --targets lists them)')
+
+    def variant(self, x, p, n, noun, cols=None, baseline=False) -> dict | None:
+        """A variant (or the baseline): explicit `cells`, or generated from its DELTA and the view/scenario columns."""
+        if not self.obj(x, p, ({"label", "cells"} if baseline else {"id", "label", "cells"}) | DELTA_KEYS, ("label",)):
+            return None
+        label = self.label(x["label"], f"{p}.label")
+        if "cells" in x:
+            for k in sorted(DELTA_KEYS & set(x)):
+                self.err(f"{p}.{k}", 'only for generated cells; remove "cells" or this key')
+            cells = self.cells(x["cells"], f"{p}.cells", n, noun)
+        elif self.ctx is None:
+            self.no_target(x, p, False)
+            self.err(f"{p}.cells", 'required (or set "target" on the card and give a DELTA)')
+            cells = None
+        else:
+            row = self.delta(x, p) if self.ctx.spec else {}
+            vid = "baseline" if baseline else x.get("id") or slug(label or "")
+            gen = [self.cell(f"{p}.cells[{j}]", f"{vid}/{cid}", [(p, row), (cp, cd)]) for j, (cid, cd, cp) in enumerate(cols or [])]
+            cells = gen if gen and all(gen) else None
+        return {"label": label, "cells": cells} if label and cells else None
+
+    def delta(self, x, p) -> dict:
+        """The DELTA keys of `x` (a card or slot), checked against the card's target."""
+        t, d = self.ctx.spec, {}
+        for k in sorted(DELTA_KEYS & set(x)):
+            v, kp = x[k], f"{p}.{k}"
+            if k == "params":
+                if not isinstance(v, dict):
+                    self.err(kp, 'must be an object like {"hero": "oracle"}')
+                    continue
+                ps = t.get("params", {})
+                d[k] = {}
+                for name, val in v.items():
+                    if name not in ps:
+                        near = get_close_matches(name, ps, 1)
+                        self.err(f"{kp}.{name}", f"undeclared param for target {self.ctx.name} (declared: {', '.join(ps) or 'none'})"
+                                 + (f"; did you mean {near[0]}?" if near else ""))
+                    elif not isinstance(val, str):
+                        self.err(f"{kp}.{name}", "must be a string")
+                    elif ps[name] and val not in ps[name]:
+                        near = get_close_matches(val, ps[name], 1)
+                        self.err(f"{kp}.{name}", f"{val!r} is not allowed for target {self.ctx.name} (use one of: {', '.join(ps[name])})"
+                                 + (f"; did you mean {near[0]}?" if near else ""))
+                    else:
+                        d[k][name] = val
+            elif k == "path":
+                if "{path}" not in t["url"]:
+                    self.err(kp, f"target {self.ctx.name} has no {{path}} in its url")
+                elif not isinstance(v, str) or not v:
+                    self.err(kp, "must be a non-empty string")
+                elif t.get("paths") and v not in t["paths"]:
+                    self.err(kp, f"{v!r} is not allowed for target {self.ctx.name} (use one of: {', '.join(t['paths'])})")
+                else:
+                    d[k] = v
+            elif k == "port":
+                if "{port}" not in t["url"]:
+                    self.err(kp, f"target {self.ctx.name} has no {{port}} in its url")
+                elif not is_int(v, 1, 65535):
+                    self.err(kp, "must be a whole number from 1 to 65535")
+                else:
+                    d[k] = v
+            elif k == "viewport":
+                if isinstance(v, str) and VIEWPORT_RE.fullmatch(v):
+                    d[k] = v
+                else:
+                    self.err(kp, 'must look like "390x844"')
+            elif k == "as":
+                if v in AS_KINDS:
+                    d[k] = v
+                else:
+                    self.err(kp, f"must be one of {', '.join(AS_KINDS)}")
+            elif k == "seconds":
+                if is_int(v, 1, 20):
+                    d[k] = v
+                else:
+                    self.err(kp, "must be a whole number from 1 to 20")
+            elif k == "wait_ms":
+                if is_int(v, 0, 10000):
+                    d[k] = v
+                else:
+                    self.err(kp, "must be a whole number of milliseconds from 0 to 10000")
+            elif k == "selector":
+                if w := self.words(v, kp, 10**6, 300):
+                    d[k] = w
+            elif k == "wait_for":
+                if w := self.words(v, kp, 10**6, 300):
+                    d[k] = w
+            elif k == "css":
+                if f := self.css_file(v, kp):
+                    d[k] = str(f)
+        return d
+
+    def cell(self, p, label, parts) -> dict | None:
+        """Resolve one generated cell: card base + row delta [+ column delta] -> a media dict via media()."""
+        ctx = self.ctx
+        if ctx is not None and ctx.spec is None and not ctx.name:
+            self.err(p, 'needs media: give image/shot/record/live/video, or a "target" on the card or on this slot')
+            return None
+        if ctx is None or ctx.spec is None:
+            return None
+        t = ctx.spec
+        if len(parts) == 2:
+            (rn, rd), (cn, cd) = parts
+            clash = sorted((set(rd) & set(cd) - {"params"}) | {f"params.{k}" for k in set(rd.get("params", {})) & set(cd.get("params", {}))})
+            if clash:
+                self.err(f"{rn} x {cn}", f"both set {', '.join(clash)}; set each on only one of the two")
+                return None
+        m: dict = {}
+        params: dict = {}
+        for src in (ctx.base, *[d for _, d in parts]):
+            params.update(src.get("params", {}))
+            m.update({k: v for k, v in src.items() if k != "params"})
+        port, path = m.get("port", t.get("port")), m.get("path", t.get("path"))
+        if "{port}" in t["url"] and port is None:
+            self.err(p, f'target {ctx.name} has no default port; set "port" on the card or the slot')
+            return None
+        if "{path}" in t["url"] and path is None:
+            self.err(p, f'target {ctx.name} needs a path; set "path" on the card or the slot' + (f" (one of: {', '.join(t['paths'])})" if t.get("paths") else ""))
+            return None
+        url = t["url"].replace("{port}", str(port)).replace("{repo}", quote(ctx.repo, safe="/~")).replace("{path}", quote(path or "", safe="/?&=#%~"))
+        if params:
+            q = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in sorted(params.items()))
+            base, frag = (url.split("#", 1) + [None])[:2]
+            url = base + ("&" if "?" in base else "?") + q + ("#" + frag if frag else "")
+        kind = m.get("as", "shot")
+        vp = m.get("viewport", t.get("viewport", "1280x800"))
+        d: dict = {kind: url, "viewport": vp}
+        if kind == "live":
+            if "css" in m:
+                self.err(p, 'css cannot be injected into a "live" embed; use "as": "shot" or "record"')
+                return None
+        else:
+            for k in ("wait_for", "wait_ms", "selector") + (("seconds",) if kind == "record" else ()) + ("css",):
+                if k in m or k in t and k != "css":
+                    d[k] = m.get(k, t.get(k))
+        if url.startswith("file://") and not Path(unquote(urlsplit(url).path)).is_file():
+            self.err(p, f"no such file for target {ctx.name}: {unquote(urlsplit(url).path)}")
+            return None
+        self.origin = (ctx.name, t["start"].replace("{port}", str(port)).replace("{repo}", ctx.repo) if t.get("start") else None)
+        try:
+            out = self.media(d, p, True)
+        finally:
+            self.origin = None
+        if out:
+            self.grid.append(f"{self.cid} {label} {kind} {url} {vp}" + (f" css={Path(d['css']).name}" if "css" in d else ""))
+        return out
+
+    def diff(self, d, path) -> dict | None:
+        if not self.obj(d, path, {"args", "cwd"}, ("args",)):
+            return None
+        args = d["args"]
+        if not isinstance(args, str):
+            self.err(f"{path}.args", 'must be a string of git diff arguments ("" = working tree)')
+            return None
+        cwd = self.path(d["cwd"]) if isinstance(d.get("cwd"), str) and d["cwd"] else None
+        if "cwd" in d and cwd is None:
             self.err(f"{path}.cwd", "must be a directory path")
             return None
         cwd = cwd or Path.cwd()
         try:
             argv = shlex.split(args)
         except ValueError as e:
-            self.err(f"{path}.diff", f"cannot parse arguments: {e}")
+            self.err(f"{path}.args", f"cannot parse arguments: {e}")
             return None
         if any(a == "-o" or a.startswith("--output") for a in argv):
-            self.err(f"{path}.diff", "--output is not allowed")
+            self.err(f"{path}.args", "--output is not allowed")
             return None
         if not cwd.is_dir():
             self.err(f"{path}.cwd", f"no such directory: {cwd}")
@@ -303,96 +875,226 @@ class Build:
         r = subprocess.run(["git", "-C", str(cwd), "diff", "--no-color", *argv], capture_output=True)
         if r.returncode not in (0, 1) or (r.returncode and not r.stdout):   # 1 = differences, with --no-index or --exit-code
             msg = r.stderr.decode(errors="replace").strip().splitlines()
-            self.err(f"{path}.diff", f"git diff failed: {msg[0] if msg else 'exit ' + str(r.returncode)}")
+            self.err(f"{path}.args", f"git diff failed: {msg[0] if msg else 'exit ' + str(r.returncode)}")
             return None
         if not r.stdout.strip():
-            self.err(f"{path}.diff", "diff is empty")
+            self.err(f"{path}.args", "diff is empty")
             return None
         data, truncated = r.stdout[:MAX_DIFF], len(r.stdout) > MAX_DIFF
-        return {"type": "diff", "args": args, "text": data.decode(errors="replace").rstrip("�"),
-                "truncated": truncated}
+        return {"args": args, "text": data.decode(errors="replace").rstrip("�"), "truncated": truncated}
 
-    # --- questions
+    def doc(self, v, path) -> dict | None:
+        if not isinstance(v, str) or not v:
+            self.err(path, "must be a file path")
+            return None
+        p = self.path(v)
+        if p.suffix.lower() not in TEXT_EXT:
+            self.err(path, "must be a .md or .txt file")
+        elif not p.is_file():
+            self.err(path, f"no such file: {v}")
+        elif p.stat().st_size > MAX_FILE:
+            self.err(path, f"file is {p.stat().st_size // 1024} KB; at most {MAX_FILE // 1024} KB")
+        else:
+            try:
+                return {"name": p.name, "text": p.read_text(encoding="utf-8")}
+            except (OSError, UnicodeDecodeError) as e:
+                self.err(path, f"cannot read {v} as UTF-8: {getattr(e, 'strerror', None) or e.reason}")
+        return None
 
     def choices(self, v, path) -> list[dict] | None:
         if isinstance(v, str):
             if v not in PRESETS:
-                self.err(path, f"unknown preset {v!r}; use {', '.join(PRESETS)}")
+                self.err(path, f"unknown preset {v!r}; use {', '.join(PRESETS)} or a list of 2..6 labels")
                 return None
-            return [{"id": i, "label": label} for i, label in PRESETS[v]]
-        if not isinstance(v, list):
-            self.err(path, "must be a list of choices or a preset name")
-            return None
-        if len(v) > 8:
-            self.err(path, f"too many choices ({len(v)}; at most 8)")
-            return None
-        out, ids = [], set()
-        for i, c in enumerate(v):
-            p = f"{path}[{i}]"
-            if not self.obj(c, p, {"id", "label", "note", "image"} | SHOT_KEYS,
-                            ("id", "label")):
-                continue
-            if "image" in c and "shot" in c:
-                self.err(p, "use image or shot, not both")
-                continue
-            if "shot" not in c and (SHOT_KEYS - {"shot"}) & set(c):
-                self.err(p, "viewport, full_page and wait_for need a shot")
-                continue
-            cid = self.ident(c["id"], f"{p}.id")
-            if cid in ids:
-                self.err(f"{p}.id", f"duplicate id {cid!r}")
-            ids.add(cid)
-            ch: dict = {"id": cid, "label": self.text(c["label"], f"{p}.label", 200)}
-            if "note" in c and (n := self.text(c["note"], f"{p}.note", 300)):
-                ch["note"] = n
-            if "image" in c or "shot" in c:
-                if (m := self.media(c, p)):
-                    ch["image"] = m
-            out.append(ch)
-        return out
+            return [{"id": c, "label": c} for c in PRESETS[v]]
 
-    def question(self, q, path, seen: set) -> dict | None:
-        if not self.obj(q, path, {"id", "title", "detail", "choices", "recommend"}, ("id", "title")):
+        def make(x, p):
+            if not isinstance(x, str):
+                self.err(p, "must be a label string")
+                return None
+            lab = self.label(x, p)
+            return {"label": lab} if lab else None
+        return self.items(v, path, 2, 6, make, noun="choices")
+
+    def question(self, x, p) -> dict | None:
+        if not self.obj(x, p, {"id", "q", "choices", "recommend"}, ("q", "choices")):
             return None
-        qid = self.ident(q["id"], f"{path}.id")
-        if qid in seen:
-            self.err(f"{path}.id", f"duplicate id {qid!r}")
-        seen.add(qid)
-        out: dict = {"id": qid, "title": self.text(q["title"], f"{path}.title", 300)}
-        if "detail" in q and (d := self.text(q["detail"], f"{path}.detail", 2000)):
-            out["detail"] = d
-        choices = self.choices(q.get("choices", []), f"{path}.choices")
-        if "recommend" in q:
-            ids = [c["id"] for c in choices or []]
-            if not isinstance(q["recommend"], str) or q["recommend"] not in ids:
-                if choices is not None:
-                    self.err(f"{path}.recommend", "must be one of the choice ids" + (f" ({', '.join(ids)})" if ids else " (this question has no choices)"))
-            else:
-                out["recommend"] = q["recommend"]
-        out["choices"] = choices or []
-        return out
+        q = self.words(x["q"], f"{p}.q", 12)
+        choices = self.choices(x["choices"], f"{p}.choices")
+        out: dict = {"q": q, "choices": choices}
+        if "recommend" in x and choices:
+            if r := self.pick_id(x["recommend"], f"{p}.recommend", [c["id"] for c in choices], "choice"):
+                out["recommend"] = r
+        return out if q and choices else None
+
+    def body(self, c: dict, t: str, path: str) -> dict:
+        """The template's slots, normalized."""
+        s: dict = {}
+        before = len(self.errs)
+        v = lambda k: f"{path}.{k}"
+        if t == "pick" and "options" in c:
+            s["options"] = self.items(c["options"], v("options"), 2, 6, lambda x, p: self.slot(x, p, {"label", "tradeoff"}, media=False, gen=True), noun="options")
+        if t in ("compare", "stage"):
+            ck, vk, noun, words, lo, hi = ("views", "variants", "view", 2, 2, 5) if t == "compare" else ("scenarios", "variants", "scenario", 4, 1, 5)
+            cols_in = self.items(c[ck], v(ck), 1, 3 if t == "compare" else 6, lambda x, p: self.slot(x, p, {"label"}, label_words=words, delta=True), noun=ck) if ck in c else None
+            n = len(cols_in) if cols_in and len(cols_in) == len(c[ck]) else None
+            cols = [(col["id"], self.deltas.get(f"{v(ck)}[{i}]", {}), f"{v(ck)}[{i}]") for i, col in enumerate(cols_in)] if n else None
+            if vk in c:
+                s[vk] = self.items(c[vk], v(vk), lo, hi, lambda x, p: self.variant(x, p, n, noun, cols), noun="variants")
+            if "baseline" in c:
+                if (bl := self.variant(c["baseline"], v("baseline"), n, noun, cols, baseline=True)) is not None:
+                    s["baseline"] = bl
+            s = {ck: cols_in, **s}
+        if t == "triage" and "items" in c:
+            s["items"] = self.items(c["items"], v("items"), 1, 40, lambda x, p: self.slot(x, p, {"label"}, media=True, gen=True), noun="items")
+        if t == "approve":
+            def point(x, p):
+                if not self.obj(x, p, {"id", "text"}, ("text",)):
+                    return None
+                text = self.words(x["text"], f"{p}.text", 12)
+                return {"text": text} if text else None
+            if "points" in c:
+                s["points"] = self.items(c["points"], v("points"), 1, 5, point, ids="p", noun="points")
+            if "diff" in c:
+                s["diff"] = self.diff(c["diff"], v("diff"))
+            if "doc" in c:
+                s["doc"] = self.doc(c["doc"], v("doc"))
+        if t == "ask" and "questions" in c:
+            s["questions"] = self.items(c["questions"], v("questions"), 1, 8, self.question, ids="q", noun="questions")
+        if "recommend" in c:
+            ids = [x["id"] for x in s.get("options") or s.get("variants") or []]
+            list_ok = len(self.errs) == before   # a broken list would make the id check misleading
+            if list_ok and (r := self.pick_id(c["recommend"], v("recommend"), ids, "variant" if t != "pick" else "option")):
+                s["recommend"] = r
+        return s
+
+    def target(self, name, path) -> dict | None:
+        """The named target from the project's .devreview.json (its load errors are reported once)."""
+        ts, errs = self.proj.load()
+        if ts is None:
+            if not self.proj_failed:
+                self.errs += errs
+                self.proj_failed = True
+            return None
+        if not isinstance(name, str) or name not in ts:
+            near = get_close_matches(str(name), ts, 1)
+            self.err(path, f"unknown target {name!r}; {self.proj.file.name} has: {', '.join(ts)}" + (f" (did you mean {near[0]}?)" if near else ""))
+            return None
+        return ts[name]
+
+    def card(self, c, path, i, seen: dict) -> dict | None:
+        if not isinstance(c, dict):
+            self.err(path, "must be an object")
+            return None
+        t = c.get("template")
+        if t not in TEMPLATES:
+            self.err(f"{path}.template", f"unknown template {t!r}; use {', '.join(TEMPLATES)}" if t is not None else f"required; use {', '.join(TEMPLATES)}")
+            return None
+        slots, required = TEMPLATES[t]
+        self.obj(c, path, COMMON | slots | {"target"} | DELTA_KEYS, ("q",) + tuple(sorted(required)))
+        out: dict = {"template": t}
+        cid = f"c{i + 1}"
+        if "id" in c:
+            cid = self.ident(c["id"], f"{path}.id")
+        self.cid, self.ctx = cid or f"c{i + 1}", None
+        extra = sorted(({"target"} | DELTA_KEYS) & set(c))
+        if extra and t not in GENERATED:
+            for k in extra:
+                self.err(f"{path}.{k}", f"targets only apply to {', '.join(sorted(GENERATED))} cards, not {t}")
+        elif "target" in c:
+            self.ctx = Ctx(str(c["target"]), self.target(c["target"], f"{path}.target"), str(self.proj.root))
+            if self.ctx.spec:
+                self.ctx.base = self.delta(c, path)
+        elif t in ("pick", "triage") and any(isinstance(x, dict) and "target" in x for x in c.get("options" if t == "pick" else "items") or []):
+            self.ctx = Ctx("", None, str(self.proj.root))
+        else:
+            self.no_target(c, path, False)
+        self.card_raw = (c, path)
+        if cid in seen:
+            self.err(f"{path}.id" if "id" in c else path, f'duplicate card id "{cid}" (same as cards[{seen[cid]}])')
+        elif cid:
+            seen[cid] = i
+        if "q" in c:
+            out["q"] = self.words(c["q"], f"{path}.q", 12)
+        if "more" in c:
+            out["more"] = self.more(c["more"], f"{path}.more")
+        body = self.body(c, t, path)
+        self.ctx = None
+        recommend = body.pop("recommend", None)
+        if recommend:
+            out["recommend"] = recommend
+        out.update(body)
+        return {"id": cid, **{k: v for k, v in out.items() if v is not None}} if cid else None
 
     def review(self, doc) -> dict | None:
-        if not self.obj(doc, "", {"title", "ask", "context", "questions"}, ("title", "ask", "questions")):
-            return None
-        title = self.text(doc["title"], "title", 120)
-        ask = self.text(doc["ask"], "ask", 2000)
-        context = []
-        ctx = doc.get("context", [])
-        if not isinstance(ctx, list) or len(ctx) > 20:
-            self.err("context", "must be a list of at most 20 blocks")
+        if not self.obj(doc, "", {"title", "cards"}, ("title", "cards")):
+            if not isinstance(doc, dict) or "cards" not in doc:
+                return None
+        title = self.words(doc["title"], "title", 6) if "title" in doc else None
+        cards = []
+        cs = doc["cards"]
+        if not isinstance(cs, list):
+            self.err("cards", "must be a list of cards")
+        elif not 1 <= len(cs) <= 12:
+            self.err("cards", f"has {len(cs)} cards, need 1..12 ({'add 1' if not cs else f'remove {len(cs) - 12}'})")
         else:
-            context = [b for i, x in enumerate(ctx) if (b := self.block(x, f"context[{i}]"))]
-        questions = []
-        qs = doc["questions"]
-        if not isinstance(qs, list) or not 1 <= len(qs) <= 30:
-            self.err("questions", "must be a list of 1 to 30 questions")
-        else:
-            seen: set = set()
-            questions = [q for i, x in enumerate(qs) if (q := self.question(x, f"questions[{i}]", seen))]
+            seen: dict = {}
+            cards = [c for i, x in enumerate(cs) if (c := self.card(x, f"cards[{i}]", i, seen))]
         if self.errs:
             return None
-        return {"title": title, "ask": ask, "context": context, "questions": questions}
+        return {"title": title, "cards": cards}
+
+
+def image_size(b: bytes) -> tuple[int, int] | None:
+    """Pixel size of a PNG, JPEG, GIF, WebP (or a simple SVG), from the bytes alone."""
+    try:
+        if b[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack(">II", b[16:24])
+        if b[:6] in (b"GIF87a", b"GIF89a"):
+            return struct.unpack("<HH", b[6:10])
+        if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+            kind = b[12:16]
+            if kind == b"VP8X":
+                return int.from_bytes(b[24:27], "little") + 1, int.from_bytes(b[27:30], "little") + 1
+            if kind == b"VP8L":
+                bits = int.from_bytes(b[21:25], "little")
+                return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+            if kind == b"VP8 ":
+                return struct.unpack("<HH", b[26:30])[0] & 0x3FFF, struct.unpack("<HH", b[26:30])[1] & 0x3FFF
+        if b[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 <= len(b):
+                if b[i] != 0xFF or b[i + 1] == 0xFF:
+                    i += 1
+                    continue
+                m = b[i + 1]
+                if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                elif 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                    return w, h
+                else:
+                    i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
+        head = b[:4096].decode("utf-8", "ignore")
+        if (tag := re.search(r"<svg\b[^>]*>", head, re.S | re.I)):
+            attr = lambda n: (m := re.search(rf'\b{n}\s*=\s*["\']\s*([\d.]+)(?:px)?\s*["\']', tag[0])) and float(m[1])
+            if attr("width") and attr("height"):
+                return round(attr("width")), round(attr("height"))
+            if (vb := re.search(r'viewBox\s*=\s*["\']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)', tag[0])):
+                return round(float(vb[1])), round(float(vb[2]))
+    except (struct.error, ValueError, IndexError):
+        pass
+    return None
+
+
+def evidence(info) -> dict | None:
+    """devshot's page errors and failed requests as {"count", "first": <= 3 strings of <= 200 chars}."""
+    if not isinstance(info, dict):
+        return None
+    lists = {k: [s for s in info[k] if isinstance(s, str)] if isinstance(info.get(k), list) else [] for k in ("errors", "failed_requests")}
+    count = sum(n if is_int(n := info.get(f"{k[:-1]}_count"), 0, 10**9) else len(lists[k]) for k in lists)
+    first = [" ".join(s.split())[:200] for s in lists["errors"] + lists["failed_requests"]][:3]
+    return {"count": count, "first": first} if count else None
 
 
 def devshot_error(r: subprocess.CompletedProcess) -> str:
@@ -410,40 +1112,60 @@ def devshot_error(r: subprocess.CompletedProcess) -> str:
 
 
 def slug(label: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:40].strip("-")
+    s = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:40].strip("-")
 
 
 def one_liner(a) -> dict:
-    q = a.q
-    title = a.title or (q if len(q) <= 120 else q[:119] + "…")
-    choices = [{"id": slug(c), "label": c} for c in a.c] or a.preset or []
-    return {"title": title, "ask": a.ask or q, "context": a.blocks,
-            "questions": [{"id": "q", "title": q, "choices": choices}]}
+    title = a.title or " ".join(a.q.split()[:6])
+    choices = a.preset or list(a.c)
+    return {"title": title, "cards": [{"template": "ask", "q": a.q, "questions": [{"q": a.q, "choices": choices}]}]}
 
 
-def run(doc: dict, base: Path, check: bool) -> int:
+def oneliner_paths(errs: list[str]) -> list[str]:
+    """Errors in -q mode name the flags, not a JSON path the agent never wrote."""
+    out: list[str] = []
+    for e in errs:
+        for old, new in (("cards[0].questions[0].choices", "-c"), ("cards[0].questions[0].q", "-q"),
+                         ("cards[0].q", "-q"), ("title", "--title")):
+            if e.startswith(old):
+                e = new + e[len(old):]
+                break
+        if e not in out:
+            out.append(e)
+    return out
+
+
+def run(doc: dict, base: Path, check: bool, quick: bool = False, proj: Proj | None = None) -> int:
+    proj = proj or Proj()
     ROOT.mkdir(mode=0o755, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=ROOT))
     try:
         os.chmod(tmp, 0o755)
-        b = Build(tmp, base, capture=not check)
+        b = Build(tmp, base, capture=not check, proj=proj)
         review = b.review(doc)
+        if review is not None and not b.errs:
+            b.check_ports()       # only once the input is valid, so mistakes cost no browser time
+        if review is not None and not b.errs:
+            b.run_jobs()
         if review is None or b.errs:
-            for e in b.errs:
+            for e in (oneliner_paths(b.errs) if quick else b.errs):
                 print(e, file=sys.stderr)
             return 1
         if check:
+            for line in b.grid:
+                print(line)
             print("ok")
             return 0
         while True:
             rid = "r-" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(6))
             if not (ROOT / rid).exists():
                 break
-        full = {"version": 1, "id": rid, "created": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "cwd": os.getcwd(), **review}
+        full = {"version": 2, "id": rid, "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "cwd": os.getcwd(), **({"source": src} if (src := proj.source()) else {}), **review}
         data = json.dumps(full, ensure_ascii=False, indent=2).encode()
         if len(data) > MAX_JSON:
-            print(f"review.json: too large ({len(data) // 1024} KB; at most {MAX_JSON // 1024} KB)", file=sys.stderr)
+            print(f"review.json: too large ({len(data) // 1024} KB; at most {MAX_JSON // 1024} KB); cut text or diff", file=sys.stderr)
             return 1
         (tmp / "review.json").write_bytes(data + b"\n")
         os.rename(tmp, ROOT / rid)
@@ -462,14 +1184,6 @@ def run(doc: dict, base: Path, check: bool) -> int:
     return 0
 
 
-class Block(argparse.Action):
-    """--md/--image/--shot/--diff append context blocks in command-line order."""
-    KEYS = {"--md": "file", "--image": "image", "--shot": "shot", "--diff": "diff"}
-
-    def __call__(self, parser, ns, value, option_string=None):
-        ns.blocks.append({self.KEYS[option_string]: value})
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(prog="devreview", add_help=False)
     ap.add_argument("file", nargs="?")
@@ -479,19 +1193,28 @@ def main() -> int:
     ap.add_argument("-c", action="append", default=[])
     ap.add_argument("--preset", choices=list(PRESETS))
     ap.add_argument("--title")
-    ap.add_argument("--ask")
-    for flag in Block.KEYS:
-        ap.add_argument(flag, action=Block, metavar="X")
-    ap.set_defaults(blocks=[])
+    ap.add_argument("--targets", nargs="?", const="", default=None, metavar="NAME")
+    ap.add_argument("--repo")
     a = ap.parse_args()
     if a.help:
         print(HELP, end="")
         return 0
+    if a.repo and not Path(a.repo).expanduser().is_dir():
+        print(f"--repo: no such directory: {a.repo}", file=sys.stderr)
+        return 1
+    proj = Proj(a.repo)
+    if a.targets is not None:
+        if a.file or a.q or a.check:
+            ap.error("--targets stands alone (optionally with --repo DIR)")
+        ts, errs = proj.load()
+        for line in errs or proj.lines(ts, a.targets):
+            print(line, file=sys.stderr if errs else sys.stdout)
+        return 1 if errs else 0
     if bool(a.file) == bool(a.q):
         ap.error("give FILE.json or -q QUESTION (see devreview --help)")
     if a.file:
-        if a.c or a.preset or a.title or a.ask or a.blocks:
-            ap.error("-c/--preset/--title/--ask/--md/--image/--shot/--diff only go with -q")
+        if a.c or a.preset or a.title:
+            ap.error("-c/--preset/--title only go with -q")
         path = Path(a.file).expanduser()
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
@@ -503,8 +1226,10 @@ def main() -> int:
             return 1
         base = path.resolve().parent
     else:
+        if bool(a.c) == bool(a.preset):
+            ap.error("-q needs either -c LABEL (2..6 times) or --preset yesno|approve|check|triage")
         doc, base = one_liner(a), Path.cwd()
-    return run(doc, base, a.check)
+    return run(doc, base, a.check, quick=bool(a.q), proj=proj)
 
 
 if __name__ == "__main__":
