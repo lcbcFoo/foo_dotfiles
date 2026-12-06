@@ -24,7 +24,9 @@ format):
   `diff` and `shot` blocks so you never re-print diffs or describe screens) and
   run `devreview file.json`.
 
-A quick yes/no that needs no context can stay in chat.
+A quick yes/no that needs no context can stay in chat. Show visual options as
+real renders (`shot` of a scratch page), not drawn mockups, and stop any
+scratch server you started for them.
 
 Give me the printed URL and a one-line summary, then end your turn. My answer
 comes back pasted, starting with `review <id>`. Ask only for real decisions,

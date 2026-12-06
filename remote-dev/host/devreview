@@ -53,6 +53,8 @@ devreview — put a decision in front of the operator, then end your turn.
 Use it when you need the operator to choose, approve or answer something that
 is easier to judge with a plan, screenshots or a diff beside it. Do not use it
 for yes/no questions you can ask in plain text.
+This help is all you need; don't read the script. Show visual options as real
+renders (devshot / `shot` of a scratch page or file:// HTML), not drawn mockups.
 
   devreview FILE.json        validate, build, print the URL (--check: validate only)
   devreview -q "Question?" [-c LABEL]... [--preset approve|triage|check|yesno]
@@ -452,8 +454,9 @@ def run(doc: dict, base: Path, check: bool) -> int:
     try:
         socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
     except OSError:
-        print(f"devreview: devfiles is not running on port {PORT} (systemctl --user enable --now devfiles)",
-              file=sys.stderr)
+        print(f"devreview: could not reach devfiles on port {PORT}; normal inside a sandbox. "
+              "The URL still works for the operator: give it and move on. "
+              "(If not sandboxed: systemctl --user enable --now devfiles)", file=sys.stderr)
     print(f"http://localhost:{PORT}/tmp/devreview/{rid}/")
     print(f'Give the operator this URL and end your turn; the reply starts with "review {rid}".')
     return 0

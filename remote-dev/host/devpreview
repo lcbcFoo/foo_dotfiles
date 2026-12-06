@@ -26,8 +26,9 @@ def main() -> int:
     try:
         socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
     except OSError:
-        print(f"devpreview: devfiles is not running on port {PORT} "
-              "(systemctl --user enable --now devfiles)", file=sys.stderr)
+        print(f"devpreview: could not reach devfiles on port {PORT}; normal inside a sandbox. "
+              "The URL still works for the operator: give it and move on. "
+              "(If not sandboxed: systemctl --user enable --now devfiles)", file=sys.stderr)
     if not args:
         print(f"http://localhost:{PORT}/")
         return 0
