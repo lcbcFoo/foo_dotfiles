@@ -101,6 +101,10 @@ hl.config({
         force_default_wallpaper = -1,
         disable_hyprland_logo = false,
     },
+
+    xwayland = {
+        force_zero_scaling = true,
+    },
 })
 
 hl.curve("easeOutQuint", { type = "bezier", points = { { 0.23, 1 }, { 0.32, 1 } } })
@@ -190,9 +194,11 @@ for i = 1, 10 do
     hl.bind(mainMod .. " + SHIFT + " .. key, hl.dsp.window.move({ workspace = i }))
 end
 
--- Special workspace (scratchpad)
+-- Special workspaces (scratchpads)
 hl.bind(mainMod .. " + S", hl.dsp.workspace.toggle_special("magic"))
 hl.bind(mainMod .. " + ALT + S", hl.dsp.window.move({ workspace = "special:magic" }))
+hl.bind(mainMod .. " + SHIFT + M", hl.dsp.exec_cmd("~/.config/hypr/scripts/toggle-foostation.sh"))
+hl.bind(mainMod .. " + ALT + M", hl.dsp.window.move({ workspace = "special:music" }))
 
 -- Scroll through existing workspaces
 hl.bind(mainMod .. " + mouse_down", hl.dsp.focus({ workspace = "e+1" }))

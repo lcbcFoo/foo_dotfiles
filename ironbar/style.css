@@ -356,3 +356,93 @@ tooltip * {
 .gpu-top-ram {
     margin-top: 10px;
 }
+
+/* foostation music module ------------------------------------------------ */
+
+.foostation {
+    margin-top: 3px;
+    margin-bottom: 3px;
+    margin-right: 6px;
+    border-radius: 8px;
+    background: @surface;
+    border: 1px solid @surface_high;
+}
+
+.foostation .foostation-summary {
+    padding: 0 10px;
+    color: @fg;
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    box-shadow: none;
+}
+
+.foostation .foostation-summary:hover {
+    background: @surface_high;
+}
+
+.foostation-popup-card {
+    min-width: 390px;
+    padding: 14px;
+    color: @fg;
+    background: @popup;
+    border: 1px solid @cyan;
+    border-radius: 10px;
+    box-shadow: rgba(0, 0, 0, 0.45) 1px 2px 8px;
+}
+
+.foostation-title {
+    padding: 2px 4px 10px;
+    margin-bottom: 2px;
+    color: @cyan;
+    border-bottom: 1px solid @surface_high;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+.foostation-info {
+    padding: 11px 13px;
+    margin-top: 8px;
+    color: @fg_dim;
+    background: @surface;
+    border: 1px solid @surface_high;
+    border-radius: 8px;
+    font-family: "SauceCodePro Nerd Font Mono", "Symbols Nerd Font Mono", monospace;
+    font-size: 13px;
+}
+
+.foostation-controls {
+    margin-top: 10px;
+}
+
+.foostation-btn {
+    padding: 6px 12px;
+    margin-right: 6px;
+    border-radius: 7px;
+    background: @surface;
+    border: 1px solid @surface_high;
+    color: @fg;
+    font-weight: bold;
+    box-shadow: none;
+}
+
+.foostation-btn:hover {
+    background: @surface_high;
+    border-color: @cyan;
+}
+
+.foostation-btn-primary {
+    color: @bg;
+    background: @cyan;
+    border-color: @cyan;
+}
+
+.foostation-btn-primary:hover {
+    background: @active;
+    border-color: @active;
+}
+
+.foostation-btn-open {
+    margin-right: 0;
+    color: @system;
+}

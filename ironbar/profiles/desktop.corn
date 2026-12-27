@@ -63,6 +63,73 @@ let {
     tooltip = "Network connection"
   }
 
+  $foostation = {
+    type = "custom"
+    name = "foostation"
+    class = "foostation"
+    bar = [
+      {
+        type = "button"
+        class = "foostation-summary"
+        label = "{{1000:~/.config/ironbar/scripts/foostation-bar.sh summary}}"
+        on_click = "popup:toggle"
+      }
+    ]
+    popup = [
+      {
+        type = "box"
+        class = "foostation-popup-card"
+        orientation = "vertical"
+        widgets = [
+          {
+            type = "label"
+            class = "foostation-title"
+            label = "{{1000:~/.config/ironbar/scripts/foostation-bar.sh header}}"
+            justify = "left"
+          }
+          {
+            type = "label"
+            class = "foostation-info"
+            label = "{{1000:~/.config/ironbar/scripts/foostation-bar.sh info}}"
+            justify = "left"
+          }
+          {
+            type = "box"
+            class = "foostation-controls"
+            orientation = "horizontal"
+            widgets = [
+              {
+                type = "button"
+                class = "foostation-btn"
+                label = "󰒮"
+                on_click = "!~/.config/ironbar/scripts/foostation-bar.sh prev"
+              }
+              {
+                type = "button"
+                class = "foostation-btn foostation-btn-primary"
+                label = "󰐎  Play / Pause"
+                on_click = "!~/.config/ironbar/scripts/foostation-bar.sh toggle"
+              }
+              {
+                type = "button"
+                class = "foostation-btn"
+                label = "󰒭"
+                on_click = "!~/.config/ironbar/scripts/foostation-bar.sh next"
+              }
+              {
+                type = "button"
+                class = "foostation-btn foostation-btn-open"
+                label = "󰎈  Open"
+                on_click = "!~/.config/hypr/scripts/toggle-foostation.sh"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+    tooltip = "Foostation · click for controls · SUPER+SHIFT+M to toggle player"
+  }
+
   // ironbar-gpu-top is maintained independently in modules/ironbar-gpu-top.
   $gpu_top = {
     type = "custom"
@@ -121,5 +188,5 @@ in {
 
   start = [ $workspaces $focused ]
   center = [ $clock ]
-  end = [ $gpu_top $volume $network $bluetooth $tray ]
+  end = [ $foostation $gpu_top $volume $network $bluetooth $tray ]
 }
